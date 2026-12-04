@@ -34,6 +34,9 @@ import { HomePage } from '@/pages/home-page'
 const ComponentsPage = lazy(() => import('@/pages/components-page').then((m) => ({ default: m.ComponentsPage })))
 const DiagnosticsPage = lazy(() => import('@/pages/diagnostics-page').then((m) => ({ default: m.DiagnosticsPage })))
 const SettingsPage = lazy(() => import('@/pages/settings-page').then((m) => ({ default: m.SettingsPage })))
+const CustomStrategyPage = lazy(() =>
+  import('@/pages/custom-strategy-page').then((m) => ({ default: m.CustomStrategyPage }))
+)
 
 /** Заготовка на те полсекунды, пока пакет раздела в пути. */
 function PageFallback() {
@@ -151,12 +154,22 @@ export default function App() {
         {page === 'components' ? (
           <ComponentsPage config={config} zapret={zapret} onRefresh={() => void refresh()} />
         ) : null}
+        {/* Вкладка своей стратегии существует, только пока включён её тумблер:
+            выключили — и страницы нет, даже если на ней стояли. */}
+        {page === 'custom' && config.zapret.customBat ? (
+          <CustomStrategyPage config={config} zapret={zapret} onRefresh={() => void refresh()} />
+        ) : null}
         {page === 'diagnostics' ? (
           <DiagnosticsPage
             config={config}
             zapret={
               zapret
-                ? { installed: zapret.installed, strategies: zapret.strategies, strategy: zapret.strategy }
+                ? {
+                    installed: zapret.installed,
+                    strategies: zapret.strategies,
+                    strategy: zapret.strategy,
+                    status: zapret.status
+                  }
                 : null
             }
             run={diagnostics}

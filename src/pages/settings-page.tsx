@@ -12,6 +12,7 @@ import type {
   AppConfig,
   AppUpdateInfo,
   ComponentKey,
+  Lang,
   HomeState,
   UpdateInfo
 } from '@shared/contract'
@@ -39,6 +40,7 @@ import {
 import appIcon from '@/assets/icon.png'
 import { useAction, useT } from '@/hooks/use-hub'
 import { toast } from '@/hooks/use-toast'
+import { VersionPicker, VersionPickButton } from '@/components/version-picker'
 
 /** Репозиторий самой программы — его и показываем в настройках. */
 const REPO_URL = 'https://github.com/kudasai012/ZapretHub'
@@ -217,11 +219,6 @@ export function SettingsPage({
               onChange={(value) => save({ general: { minimizeToTray: value } })}
             />
             <ToggleRow
-              label={t('set.start_minimized')}
-              checked={config.general.startMinimized}
-              onChange={(value) => save({ general: { startMinimized: value } })}
-            />
-            <ToggleRow
               label={t('set.check_on_start')}
               checked={config.general.checkUpdatesOnStart}
               onChange={(value) => save({ general: { checkUpdatesOnStart: value } })}
@@ -277,10 +274,15 @@ export function SettingsPage({
       </Card>
 
       {/* Для опытных */}
-      <AdvancedCard config={config} t={t} save={save} />
+      <AdvancedCard
+        config={config}
+        t={t}
+        save={save}
+        zapretRunning={home?.zapretState?.status === 'running'}
+      />
 
       {/* Обновления */}
-      <UpdatesCard home={home} appVersion={appVersion} t={t} action={action} onShowRelease={onShowRelease} />
+      <UpdatesCard home={home} appVersion={appVersion} lang={config.general.language} t={t} action={action} onShowRelease={onShowRelease} />
 
       {/* О программе — последним: это сведения, а не то, чем пользуются каждый день. */}
       <Card>
@@ -312,7 +314,7 @@ export function SettingsPage({
               <Button
                 variant="outline"
                 size="sm"
-                className="shrink-0"
+                className="shrink-0 border-warning/40 text-warning hover:bg-warning/10 hover:text-warning"
                 disabled={busyReinstall}
                 onClick={() => void reinstall()}
                 title={t('set.reinstall_hint')}
@@ -324,7 +326,7 @@ export function SettingsPage({
             <Button
               variant="outline"
               size="sm"
-              className="shrink-0"
+              className="shrink-0 border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive"
               disabled={!canUninstall}
               onClick={() => setAskUninstall(true)}
               title={canUninstall ? t('set.uninstall_hint') : uninstallWhy || t('set.uninstall_missing')}
@@ -410,16 +412,47 @@ export function SettingsPage({
 function ToggleRow({
   label,
   checked,
-  onChange
+  onChange,
+  onSwitch
 }: {
   label: string
   checked: boolean
-  onChange: (value: boolean) => void
+  onChange?: (value: boolean) => void
+  /**
+   * Обработчик, который НЕЛЬЗЯ дублировать (подтверждение, вопрос): строка
+   * перестаёт быть <label> — Radix продублировал бы клик по подписи, и два
+   * вызова подряд читались бы как «включить и сразу выключить».
+   */
+  onSwitch?: (value: boolean) => void
 }) {
+  const fire = onSwitch ?? onChange ?? (() => {})
+  const body = (
+    <>
+      <span className="text-sm">{label}</span>
+      <Switch checked={checked} onCheckedChange={fire} />
+    </>
+  )
+  // С onSwitch строка — div: label дал бы щелчку по подписи дёрнуть тумблер
+  // второй раз, и одно движение мыши превратилось бы в два вопроса.
+  if (onSwitch) {
+    return (
+      <div
+        role="button"
+        tabIndex={-1}
+        onClick={(event) => {
+          // клик по самому тумблеру уже обработан его onCheckedChange
+          if ((event.target as HTMLElement).closest('button[role="switch"]')) return
+          fire(!checked)
+        }}
+        className="flex cursor-pointer items-center justify-between gap-3 rounded-md px-1 py-1.5 hover:bg-accent/40"
+      >
+        {body}
+      </div>
+    )
+  }
   return (
     <label className="flex cursor-pointer items-center justify-between gap-3 rounded-md px-1 py-1.5 hover:bg-accent/40">
-      <span className="text-sm">{label}</span>
-      <Switch checked={checked} onCheckedChange={onChange} />
+      {body}
     </label>
   )
 }
@@ -436,13 +469,20 @@ type Translate = (key: string, params?: Record<string, string | number>) => stri
 function AdvancedCard({
   config,
   t,
-  save
+  save,
+  zapretRunning
 }: {
   config: AppConfig
   t: Translate
   save: (patch: Record<string, unknown>) => void
+  /** Работает ли обход zapret: выключение своей стратегии перезапускает его. */
+  zapretRunning: boolean
 }) {
   const [confirmOpen, setConfirmOpen] = useState(false)
+  // Подтверждения своей стратегии: включение (она для опытных) и выключение,
+  // когда она работает текущей — обход уйдёт на general.bat.
+  const [askCustomOn, setAskCustomOn] = useState(false)
+  const [askCustomOff, setAskCustomOff] = useState(false)
   // секунды, которые осталось ждать: раньше на кнопке просто висело «5 с», и
   // непонятно было, идёт отсчёт или программа зависла
   const [left, setLeft] = useState(0)
@@ -494,6 +534,26 @@ function AdvancedCard({
             }}
           />
           <p className="text-xs text-muted-foreground">{t('diag.targets_unlock_hint')}</p>
+          <Separator />
+          <ToggleRow
+            label={t('set.custom_bat')}
+            checked={config.zapret.customBat}
+            onSwitch={() => {
+              // Оба направления — с подтверждением: включение открывает
+              // доступ к команде запуска (раздел и так помечен «для
+              // опытных»), а выключение работающей своей стратегии
+              // переключает обход на general.bat — об этом надо сказать до,
+              // а не после. Сам тумблер не двигается: конфиг меняется только
+              // по «Продолжить» в диалоге, и checked всегда с ним согласован.
+              // Смотрим по конфигу, а не по событию: Radix зовёт обработчик
+              // со своим «желаемым» значением, а оно после отмены диалога
+              // расходится с настоящим.
+              if (!config.zapret.customBat) setAskCustomOn(true)
+              else if (config.zapret.strategy === 'custom.bat') setAskCustomOff(true)
+              else save({ zapret: { customBat: false } })
+            }}
+          />
+          <p className="text-xs text-muted-foreground">{t('set.custom_bat_hint')}</p>
         </CardContent>
       </Card>
 
@@ -520,6 +580,69 @@ function AdvancedCard({
               Отдельной строкой про это писать не нужно — она только шумит. */}
         </DialogContent>
       </Dialog>
+
+      {/* Своя стратегия: включение — только с подтверждением. */}
+      <Dialog open={askCustomOn} onOpenChange={setAskCustomOn}>
+        <DialogContent className="data-[state=closed]:animate-none">
+          <DialogHeader>
+            <DialogTitle>{t('set.custom_confirm_title')}</DialogTitle>
+            <DialogDescription className="whitespace-pre-line">
+              {t('set.custom_confirm_body')}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setAskCustomOn(false)}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              onClick={() => {
+                save({ zapret: { customBat: true } })
+                setAskCustomOn(false)
+              }}
+            >
+              {t('common.continue')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* …и выключение тоже, когда она текущая: обход уйдёт на general.bat,
+          и человек должен это знать заранее. Одним сохранением: обе правки
+          ложатся в конфиг вместе, и компоненты сразу показывают general.bat. */}
+      <Dialog open={askCustomOff} onOpenChange={setAskCustomOff}>
+        <DialogContent className="data-[state=closed]:animate-none">
+          <DialogHeader>
+            <DialogTitle>{t('set.custom_off_title')}</DialogTitle>
+            <DialogDescription className="whitespace-pre-line">
+              {t('set.custom_off_body')}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setAskCustomOff(false)}>
+              {t('common.cancel')}
+            </Button>
+            {/* Одним сохранением: обе правки ложатся в конфиг вместе, и
+                компоненты сразу показывают general.bat. А если обход
+                работал — перезапускаем: иначе winws продолжил бы со своей
+                стратегией, хотя диалог обещал переход на general.bat, и на
+                экране с работающим обходом сошлись бы разные имена. */}
+            <Button
+              onClick={() => {
+                void (async () => {
+                  await save({ zapret: { customBat: false, strategy: 'general.bat' } })
+                  setAskCustomOff(false)
+                  if (zapretRunning) {
+                    const stopped = await window.hub.process.stop('zapret')
+                    if (stopped.ok) await window.hub.process.start('zapret')
+                  }
+                })()
+              }}
+            >
+              {t('common.continue')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   )
 }
@@ -534,17 +657,21 @@ function AdvancedCard({
 function UpdatesCard({
   home,
   appVersion,
+  lang,
   t,
   action,
   onShowRelease
 }: {
   home: HomeState | null
   appVersion: string
+  lang: Lang
   t: Translate
   action: ReturnType<typeof useAction>
   onShowRelease: () => void
 }) {
   const [offer, setOffer] = useState<{ key: ComponentKey; info: UpdateInfo } | null>(null)
+  // Какой компонент сейчас выбирает версию: окно одно на оба.
+  const [pickerKey, setPickerKey] = useState<ComponentKey | null>(null)
 
   const checkComponent = async (key: ComponentKey) => {
     const value = await action(window.hub.updates.check(true), {})
@@ -595,6 +722,9 @@ function UpdatesCard({
                   <p className="truncate text-sm">{item.name}</p>
                   <p className="text-xs text-muted-foreground">{item.version}</p>
                 </div>
+                {/* Выбор версии вручную — слева от «Проверить»: сначала
+                    человек решает, какая версия нужна, потом проверяет. */}
+                <VersionPickButton lang={lang} onClick={() => setPickerKey(item.key)} />
                 <Button size="sm" variant="outline" onClick={() => void checkComponent(item.key)}>
                   <RefreshCw className="h-3.5 w-3.5" />
                   {t('upd.check_one')}
@@ -643,6 +773,16 @@ function UpdatesCard({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <VersionPicker
+        open={pickerKey !== null}
+        onOpenChange={(open) => !open && setPickerKey(null)}
+        componentKey={pickerKey ?? 'zapret'}
+        name={pickerKey === 'tgws' ? 'tg-ws-proxy' : 'zapret-discord-youtube'}
+        current={versions.find((item) => item.key === pickerKey)?.version ?? ''}
+        lang={lang}
+        onInstalled={() => undefined}
+      />
     </>
   )
 }

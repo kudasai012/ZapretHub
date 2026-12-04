@@ -9,7 +9,7 @@
  *       data/          конфиг, манифест версий, логи, бэкапы
  *
  * Именно Roaming: app.getPath('appData') отдаёт %APPDATA%. Деинсталлятор
- * (build/installer.nsh) чистит эту же папку — проверка verify/uninstall-data-check.js
+ * (installer/installer.nsh) чистит эту же папку — проверка verify/uninstall-data-check.js
  * следит, чтобы они не разъехались.
  *
  *   C:/Program Files/Zapret Hub/
@@ -113,12 +113,20 @@ export function findFileDeep(root: string, name: string, depth: number): string 
   return null
 }
 
-/** Примета пакета zapret: service.bat и рядом winws.exe (в bin или в корне). */
+/**
+ * Имена бинарника winws.
+ *
+ * С пакета 2.0.0 zapret переехал на ядро zapret2, и бинарник называется
+ * winws2.exe; в пакетах 1.x это winws.exe. Работаем с обоими именами: у
+ * человека может лежать и старый пакет, и новый.
+ */
+export const WINWS_NAMES = ['winws.exe', 'winws2.exe']
+
+/** Примета пакета zapret: service.bat и рядом winws (в bin или в корне). */
 export function looksLikeZapret(dir: string): boolean {
   if (!fs.existsSync(path.join(dir, 'service.bat'))) return false
-  return (
-    fs.existsSync(path.join(dir, 'bin', 'winws.exe')) ||
-    fs.existsSync(path.join(dir, 'winws.exe'))
+  return WINWS_NAMES.some(
+    (name) => fs.existsSync(path.join(dir, 'bin', name)) || fs.existsSync(path.join(dir, name))
   )
 }
 
@@ -203,17 +211,23 @@ export function resolveTgwsDir(): string {
  */
 export function resolveZapretBinDir(): string {
   const dir = resolveZapretDir()
-  if (fs.existsSync(path.join(dir, 'winws.exe'))) return dir
+  if (WINWS_NAMES.some((name) => fs.existsSync(path.join(dir, name)))) return dir
   return path.join(dir, 'bin')
 }
 
-/** Путь к winws.exe: сначала там, где пакет лежит по правилам, затем поиск. */
+/** Путь к winws: сначала там, где пакет лежит по правилам, затем поиск. */
 export function resolveWinws(): string | null {
   const dir = resolveZapretDir()
-  const direct = [path.join(dir, 'bin', 'winws.exe'), path.join(dir, 'winws.exe')]
-  const found = direct.find((candidate) => fs.existsSync(candidate))
-  if (found) return found
-  return findFileDeep(dir, 'winws.exe', 3)
+  for (const name of WINWS_NAMES) {
+    const direct = [path.join(dir, 'bin', name), path.join(dir, name)]
+    const found = direct.find((candidate) => fs.existsSync(candidate))
+    if (found) return found
+  }
+  for (const name of WINWS_NAMES) {
+    const found = findFileDeep(dir, name, 3)
+    if (found) return found
+  }
+  return null
 }
 
 /** Путь к exe tg-ws-proxy: ожидаемое имя, иначе любой подходящий в папке. */
@@ -427,9 +441,9 @@ function uninstallerFromRegistry(): string | null {
  * человек жал кнопку, ничего не происходило, и разбираться было негде.
  */
 export async function openInFileManager(
-  target: 'components' | 'logs'
+  target: 'components' | 'logs' | 'zapret'
 ): Promise<{ ok: boolean; path: string; reason: string }> {
-  const dir = target === 'components' ? COMPONENTS_DIR : LOGS_DIR
+  const dir = target === 'components' ? COMPONENTS_DIR : target === 'zapret' ? ZAPRET_DIR : LOGS_DIR
   try {
     fs.mkdirSync(dir, { recursive: true })
   } catch (error) {

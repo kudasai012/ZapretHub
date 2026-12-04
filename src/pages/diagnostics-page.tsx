@@ -68,20 +68,51 @@ export function DiagnosticsPage({
   run
 }: {
   config: AppConfig
-  zapret: { installed: boolean; strategies: string[]; strategy: string } | null
+  zapret: { installed: boolean; strategies: string[]; strategy: string; status: string } | null
   run: ReturnType<typeof useDiagnostics>
 }) {
   const t = useT(config.general.language)
   const action = useAction(t)
+
+  /**
+   * Выбор стратегии из диагностики («Выбрать» у лучшей и в строке).
+   *
+   * Пишет конфиг И перезапускает работающий обход: голый setStrategy менял
+   * только надпись, а winws продолжал со старой стратегией — на экране
+   * было одно имя, работало другое. В Компонентах перезапуск был всегда,
+   * здесь делаем так же, чтобы имя нигде не расходилось с работающим
+   * обходом.
+   */
+  const chooseStrategy = (name: string) => {
+    void action(
+      (async () => {
+        await window.hub.zapret.setStrategy(name)
+        if (zapret?.status === 'running') {
+          const stopped = await window.hub.process.stop('zapret')
+          if (!stopped.ok) throw new Error(stopped.reason || 'stop failed')
+          const started = await window.hub.process.start('zapret')
+          if (!started.ok) throw new Error(started.reason || 'start failed')
+        }
+      })(),
+      { success: t('diag.chosen', { name }) }
+    )
+  }
   // Прогон идёт в главном процессе и переживает переходы между разделами:
   // состояние приходит событиями, а не живёт в памяти этой страницы. Ушёл с
   // раздела и вернулся — прогон на месте, и второй раз его не запустить.
-  const { results, busy, strategy: running, done, total, merge } = run
+  const { results, busy, strategy: running, done, total, merge, generation } = run
   const [targets, setTargets] = useState<string[]>([])
   // выбранные для прогона стратегии: пустой набор = гоняем все
   const [selected, setSelected] = useState<string[]>([])
   // у каких стратегий раскрыт журнал проверки
   const [opened, setOpened] = useState<string[]>([])
+  // Панель лучшей стратегии человек может закрыть совсем: итог прогона всё
+  // равно виден в рейтинге ниже, а панель занимает место. Запоминаем, какую
+  // панель закрыли: новый прогон с другим победителем откроет её снова.
+  // Скрытие по имени не годится: тот же набор прогоняют дважды, и вторая
+  // панель того же победителя была бы уже закрыта. Поэтому запоминаем
+  // момент скрытия, а панель относится к результатам, которые старше.
+  const [dismissedGeneration, setDismissedGeneration] = useState(-1)
 
   useEffect(() => {
     let alive = true
@@ -114,7 +145,13 @@ export function DiagnosticsPage({
     const queue = selected.length > 0 ? selected : zapret?.strategies ?? []
     if (queue.length === 0) return
     const value = await action(window.hub.diagnostics.runQueue(queue), {})
-    if (!value || value.busy) return
+    // «Занято» — это и проверка с главной: она подняла winws, и прогон
+    // набора сейчас сбил бы её. Обеим сторонам говорим одно и то же.
+    if (value?.busy) {
+      toast({ title: t('home.probe_sweep_busy'), variant: 'warning' })
+      return
+    }
+    if (!value) return
     if (value.winner && value.applied) {
       toast({ title: t('diag.chosen', { name: value.winner }), variant: 'success' })
     }
@@ -196,6 +233,9 @@ export function DiagnosticsPage({
     .map((name) => ({ name, ...scoreStrategy(results[name]) }))
     .sort((a, b) => b.percent - a.percent || b.ok - a.ok)[0]
   const bestMs = best ? averageMs(results[best.name]) : 0
+  // Панель относится к поколению результатов: скрыли её — следующий прогон
+  // (даже с тем же победителем) покажет её снова.
+  const bestDismissed = dismissedGeneration === generation && generation > 0
 
   return (
     <div className="space-y-6">
@@ -213,8 +253,19 @@ export function DiagnosticsPage({
       ) : null}
 
       {/* Итог прогона: одна карточка, которую понимают без чтения таблицы. */}
-      {best && best.percent > 0 ? (
-        <Card>
+      {best && best.percent > 0 && !bestDismissed ? (
+        <Card className="relative">
+          {/* Крестик убирает панель целиком: дальше о победителе напоминает
+              первая строка рейтинга. */}
+          <button
+            type="button"
+            onClick={() => setDismissedGeneration(generation)}
+            aria-label={t('diag.best_hide')}
+            title={t('diag.best_hide')}
+            className="absolute right-2 top-2 rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
           <CardContent className="flex flex-wrap items-center gap-4 p-5">
             <div className="min-w-0 flex-1">
               <p className="text-xs font-semibold text-muted-foreground">{t('diag.best_choice')}</p>
@@ -232,14 +283,7 @@ export function DiagnosticsPage({
             {zapret.strategy === best.name ? (
               <Badge variant="muted">{t('diag.best_card_note')}</Badge>
             ) : (
-              <Button
-                size="sm"
-                onClick={() =>
-                  void action(window.hub.zapret.setStrategy(best.name), {
-                    success: t('diag.chosen', { name: best.name })
-                  })
-                }
-              >
+              <Button size="sm" onClick={() => chooseStrategy(best.name)}>
                 {t('diag.choose')}
               </Button>
             )}
@@ -417,6 +461,7 @@ export function DiagnosticsPage({
               onPick={toggleSelected}
               onTest={testOne}
               onToggleDetails={toggleDetails}
+              onChoose={chooseStrategy}
               t={t}
             />
           ))}
@@ -455,6 +500,7 @@ const StrategyRow = memo(function StrategyRow({
   onPick,
   onTest,
   onToggleDetails,
+  onChoose,
   t
 }: {
   name: string
@@ -470,6 +516,7 @@ const StrategyRow = memo(function StrategyRow({
   onPick: (name: string) => void
   onTest: (name: string) => Promise<void>
   onToggleDetails: (name: string) => void
+  onChoose: (name: string) => void
   t: (key: string, params?: Record<string, string | number>) => string
 }) {
   const ok = tested ? tested.filter(targetOk).length : 0
@@ -546,7 +593,7 @@ const StrategyRow = memo(function StrategyRow({
             variant="outline"
             size="sm"
             className="h-7 text-xs"
-            onClick={() => void window.hub.zapret.setStrategy(name)}
+            onClick={() => onChoose(name)}
           >
             <Check className="h-3.5 w-3.5" />
             {t('diag.choose')}

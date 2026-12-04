@@ -339,7 +339,10 @@ export async function applyBrowsersDoh(url: string | null): Promise<DohApplyResu
 
   for (const def of BROWSERS) {
     if (!installed(def)) continue
-    if (def.storage.kind === 'local-state' && (await pidsByName(def.process)).length > 0) {
+    // Запущенность спрашиваем свежую (fresh): перед записью в чужие файлы
+    // нельзя опираться на снимок секундной давности — человек мог как раз
+    // закрыть браузер, и запись уже безопасна.
+    if (def.storage.kind === 'local-state' && (await pidsByName(def.process, true)).length > 0) {
       // запущенный Opera GX перепишет Local State на выходе — запись пропадёт
       result.busy.push(def.id)
       continue

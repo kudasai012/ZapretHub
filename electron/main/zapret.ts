@@ -1,5 +1,5 @@
 /**
- * Компонент zapret-discord-youtube (winws.exe).
+ * Компонент zapret-discord-youtube (winws.exe, с пакета 2.0 — winws2.exe).
  *
  * Ключевая идея: стратегии из .bat-файлов не запускаются через cmd.exe, а
  * разбираются и преобразуются в прямой запуск bin/winws.exe дочерним
@@ -26,7 +26,8 @@ import {
   releaseWinDivert,
   removeService,
   type ServiceState,
-  WINDIVERT_SERVICES
+  WINDIVERT_SERVICES,
+  winwsPids
 } from './win32'
 
 export const SERVICE_NAME = 'zapret'
@@ -44,6 +45,38 @@ export const USER_LISTS: Record<string, string> = {
 
 /** Порядок списков в интерфейсе: основной список и его пользовательская часть сверху. */
 const LIST_ORDER = ['list-general.txt', 'list-general-user.txt']
+
+/**
+ * Своя стратегия опытного человека. Имя одно и постоянное: иначе каждая
+ * правка порождала бы новый файл, и в списке стратегий копился бы мусор.
+ */
+export const CUSTOM_BAT = 'custom.bat'
+
+/** Шапка custom.bat. Только ASCII: cmd читает .bat в OEM-кодировке. */
+const CUSTOM_BAT_HEADER = [
+  'rem custom.bat - your own zapret strategy.',
+  'rem It is parsed like the package presets: %BIN%, %LISTS%, %LUA%,',
+  'rem %GameFilterTCP%, %GameFilterUDP%, %YoutubeWSOptions% and',
+  'rem %YoutubeWSProfile% are substituted, ^! unescapes to !,',
+  'rem and ^ at end of line joins lines (blank lines are allowed).',
+  'rem A starting point follows (a copy of general.bat when it is available).',
+  'rem --------------------------------------------------------',
+  ''
+].join('\r\n')
+
+/** Каркас на случай, если пакет не установлен и взять general.bat неоткуда. */
+const CUSTOM_BAT_SKELETON = [
+  '@echo off',
+  'rem Minimal skeleton. Install the zapret component, then replace this',
+  'rem with a real strategy (take general.bat as a reference).',
+  'set "BIN=%~dp0bin\\"',
+  'set "LISTS=%~dp0lists\\"',
+  'start "zapret: custom" /min "%BIN%winws2.exe" --wf-tcp=80,443 --wf-udp=443 ^',
+  '--filter-udp=443 --hostlist="%LISTS%list-general.txt" --dpi-desync=fake ^',
+  '--new ^',
+  '--filter-tcp=80,443 --hostlist="%LISTS%list-general.txt" --dpi-desync=fake,split2',
+  ''
+].join('\r\n')
 
 export class ZapretError extends Error {}
 
@@ -318,6 +351,11 @@ export class ZapretComponent {
     return path.join(this.dir, 'utils')
   }
 
+  /** Скрипты ядра zapret2 (пакет 2.0+): lua-правила десинхронизации. */
+  get luaDir(): string {
+    return path.join(this.dir, 'lua')
+  }
+
   /**
    * Путь к winws.exe. Спрашиваем у paths каждый раз: пакет могли доставить
    * в папку с другим именем, и тогда жёсткий путь врал бы «не установлен».
@@ -384,7 +422,14 @@ export class ZapretComponent {
     const files = fs
       .readdirSync(this.dir)
       .filter((name) => name.toLowerCase().endsWith('.bat') && !name.toLowerCase().startsWith('service'))
-    return files.sort((a, b) => (naturalKey(a).join('\u0000') < naturalKey(b).join('\u0000') ? -1 : 1))
+    // Своя стратегия видна в списке, только когда включена в настройках:
+    // случайный человек не выберет её вместо пресета и не получит обход,
+    // который собран неизвестно как.
+    const customOn = configStore.get().zapret.customBat === true
+    const visible = customOn
+      ? files
+      : files.filter((name) => name.toLowerCase() !== CUSTOM_BAT)
+    return visible.sort((a, b) => (naturalKey(a).join('\u0000') < naturalKey(b).join('\u0000') ? -1 : 1))
   }
 
   private readBat(file: string): string[] {
@@ -399,19 +444,41 @@ export class ZapretComponent {
    * `echo a^` + перенос + `b` в cmd печатает `ab`, а не `a b`. Поэтому
    * склеиваем без разделителя — иначе длинное значение, разорванное на две
    * строки, превратилось бы в два аргумента.
+   *
+   * Пустая строка ВНУТРИ продолжения команду не заканчивает: в cmd
+   * экранированный кареткой перевод строки становится литералом, разбор идёт
+   * дальше, и аргументы после пустой строки доезжают до программы. Батники
+   * пакета 2.0 пишут секции именно так:
+   *
+   *   start ... winws2.exe --wf-tcp-out=80,443 ^
+   *   <пустая строка>
+   *   --lua-init=@"%LUA%blobs.lua" ^
+   *
+   * Если бы пустая строка рвала команду, winws2 получил бы одни фильтры
+   * --wf-* без единого правила десинхронизации — обход «запущен», но не
+   * работает. Своя же служба пакета (service.bat) читает эти батники так же:
+   * копит строки в аргументы, не останавливаясь на пустых.
    */
   private static joinContinuations(lines: string[]): string[] {
     const joined: string[] = []
     let buffer = ''
+    let continuing = false
     for (const line of lines) {
       const stripped = line.replace(/\s+$/, '')
+      // Пустая строка внутри продолжения — просто разделитель секций.
+      if (continuing && stripped === '') {
+        buffer += ' '
+        continue
+      }
       if (stripped.endsWith('^')) {
         buffer += stripped.slice(0, -1)
+        continuing = true
         continue
       }
       buffer += stripped
       joined.push(buffer)
       buffer = ''
+      continuing = false
     }
     if (buffer) joined.push(buffer)
     return joined
@@ -435,6 +502,9 @@ export class ZapretComponent {
     }
     variables.BIN = `${this.binDir}${path.sep}`
     variables.LISTS = `${this.listsDir}${path.sep}`
+    // Пакет 2.0 сам задаёт %LUA% в set-строке; подставляем и мы — на случай
+    // батника, где этой строки нет (свои стратегии, обрезанный пакет).
+    variables.LUA = `${this.luaDir}${path.sep}`
     return variables
   }
 
@@ -516,6 +586,78 @@ export class ZapretComponent {
     }
   }
 
+  /**
+   * Режим YouTube WS из пакета 2.0.
+   *
+   * Отдельный профиль с wssize для googlevideo — чинит прогрузку видео ценой
+   * скорости. service.bat хранит выбор в utils/youtube_ws.enabled (строка
+   * «mode=...»), а при отсутствии файла включает ws-disorder. Повторяем эту
+   * логику в точности, включая край «неизвестный режим = выключено»: именно
+   * так отвечает service.bat на испорченный файл.
+   */
+  private youtubeWsMode(): string {
+    // Источник истины — наш конфиг: человек меняет режим из программы, и
+    // переустановка service.bat (или его обновление) не должна её молча
+    // перекрывать. Файл youtube_ws.enabled при этом пишем всегда — его
+    // читает service.bat из пакета, и оба видят один режим.
+    const mode = configStore.get().zapret.youtubeWs
+    const known = ['disabled', 'ws-fake', 'ws-disorder', 'ws-disorder2']
+    return known.includes(mode) ? mode : 'ws-disorder'
+  }
+
+  /**
+   * Пишет режим YouTube WS так, как это делает service.bat: файл
+   * utils/youtube_ws.enabled со строкой «mode=...». Тогда и пакетный
+   * service.bat (Install/Remove Service) видит тот же режим, что выбран у
+   * нас.
+   */
+  applyYoutubeWs(mode?: string): void {
+    const target = mode ?? configStore.get().zapret.youtubeWs
+    const known = ['disabled', 'ws-fake', 'ws-disorder', 'ws-disorder2']
+    const value = known.includes(target) ? target : 'ws-disorder'
+    try {
+      fs.mkdirSync(this.utilsDir, { recursive: true })
+      fs.writeFileSync(path.join(this.utilsDir, 'youtube_ws.enabled'), `mode=${value}\n`, 'utf8')
+    } catch (error) {
+      throw new ZapretError(
+        `Не удалось применить режим YouTube WS: ${error instanceof Error ? error.message : error}`
+      )
+    }
+  }
+
+  /**
+   * Значения %YoutubeWSOptions% / %YoutubeWSProfile% по логике service.bat.
+   *
+   * В пакете 2.0 эти переменные заполняет `call service.bat load_youtube_ws`,
+   * а мы батник не исполняем — без подстановки в командной строке остался бы
+   * голый «%YoutubeWSOptions%», и winws2 упал бы на незнакомом аргументе.
+   * Пути к lua даём абсолютные: service.bat пишет «..\lua\», потому что
+   * запускает winws2 из папки bin, а мы запускаем из папки пакета.
+   */
+  private youtubeWsValues(): Record<string, string> {
+    const mode = this.youtubeWsMode()
+    if (mode === 'disabled') return { YOUTUBEWSOPTIONS: '', YOUTUBEWSPROFILE: '' }
+    const actions: Record<string, string> = {
+      'ws-fake':
+        '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5' +
+        ' --lua-desync=multidisorder:pos=1,midsld:ip_id=zero',
+      'ws-disorder': '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero',
+      'ws-disorder2': '--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero'
+    }
+    const extra = mode === 'ws-fake' ? ' --blob=gz:0x00000000' : ''
+    const lua = this.luaDir
+    const options =
+      `--wf-tcp-empty=1 --ipcache-hostname=1` +
+      ` --lua-init=@"${path.join(lua, 'wssize-compensate.lua')}"` +
+      ` --lua-init=@"${path.join(lua, 'wssize-retry.lua')}"${extra}`
+    const profile =
+      `--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com` +
+      ` --payload=all --in-range=-s1 --lua-desync=wssize_first_retry` +
+      ` --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1` +
+      ` --payload=tls_client_hello ${actions[mode]} --new`
+    return { YOUTUBEWSOPTIONS: options, YOUTUBEWSPROFILE: profile }
+  }
+
   /** Возвращает (путь к winws.exe, аргументы) для выбранной стратегии. */
   parseStrategy(name?: string): { exe: string; args: string[] } {
     const strategy = name ?? configStore.get().zapret.strategy
@@ -524,7 +666,7 @@ export class ZapretComponent {
 
     const lines = this.readBat(batPath)
     const variables = this.batVariables(lines)
-    Object.assign(variables, this.gameFilterValues())
+    Object.assign(variables, this.gameFilterValues(), this.youtubeWsValues())
     const commands = ZapretComponent.joinContinuations(lines)
 
     for (const command of commands) {
@@ -543,7 +685,8 @@ export class ZapretComponent {
         this.log(`в стратегии ${strategy} после подстановки остался символ % — проверьте файл`)
       }
       const tokens = tokenizeWindows(expanded.text)
-      const exeIndex = tokens.findIndex((token) => token.toLowerCase().endsWith('winws.exe'))
+      // Пакет 2.0 запускает winws2.exe, пакеты 1.x — winws.exe.
+      const exeIndex = tokens.findIndex((token) => /winws2?\.exe$/i.test(token))
       if (exeIndex === -1) continue
       const exe = path.isAbsolute(tokens[exeIndex])
         ? tokens[exeIndex]
@@ -553,7 +696,7 @@ export class ZapretComponent {
     }
 
     throw new ZapretError(
-      `Не удалось разобрать стратегию ${strategy}: команда запуска winws.exe не найдена`
+      `Не удалось разобрать стратегию ${strategy}: команда запуска winws не найдена`
     )
   }
 
@@ -717,6 +860,52 @@ export class ZapretComponent {
     return fs.readFileSync(file, 'utf8')
   }
 
+  // ------------------------------------------------------------ своя стратегия
+
+  /**
+   * Создаёт custom.bat, если его ещё нет.
+   *
+   * Основой служит general.bat пакета: пустой файл человеку не помогает — он
+   * не помнит ни имён переменных, ни порядка секций, а рабочий пресет под
+   * рукой превращает «написать с нуля» в «поправить под себя». Пакета нет —
+   * пишем минимальный каркас, он запустится после установки компонента.
+   */
+  ensureCustomBat(): void {
+    const file = path.join(this.dir, CUSTOM_BAT)
+    if (fs.existsSync(file)) return
+    let body = ''
+    try {
+      body = fs.readFileSync(path.join(this.dir, 'general.bat'), 'utf8')
+    } catch {
+      /* компонент не установлен — кладём каркас */
+    }
+    if (!body.trim()) body = CUSTOM_BAT_SKELETON
+    // В .bat только ASCII: национальные буквы в rem ломают кодировку cmd.
+    fs.writeFileSync(file, `${CUSTOM_BAT_HEADER}${body.replace(/^\uFEFF/, '')}`, 'utf8')
+  }
+
+  /** Содержимое custom.bat; файла нет — создаём из пресета пакета. */
+  readCustomBat(): string {
+    const file = path.join(this.dir, CUSTOM_BAT)
+    if (!fs.existsSync(file)) this.ensureCustomBat()
+    if (!fs.existsSync(file)) throw new ZapretError('Компонент zapret не установлен')
+    return fs.readFileSync(file, 'utf8')
+  }
+
+  /**
+   * Пишет custom.bat. Пустой файл или файл без строки запуска winws не
+   * принимаем: такая стратегия упадёт при старте, и лучше сказать об этом
+   * здесь, у кнопки «Сохранить», чем в журнале обхода.
+   */
+  writeCustomBat(text: string): void {
+    if (!text.trim()) throw new ZapretError('custom.bat пуст — напишите команду запуска winws')
+    if (!/winws2?\.exe/i.test(text)) {
+      throw new ZapretError('в custom.bat нет строки запуска winws (winws.exe или winws2.exe)')
+    }
+    const file = path.join(this.dir, CUSTOM_BAT)
+    fs.writeFileSync(file, text.endsWith('\n') ? text : `${text}\n`, 'utf8')
+  }
+
   writeUserList(name: string, text: string): void {
     const file = path.join(this.listsDir, name)
     fs.mkdirSync(path.dirname(file), { recursive: true })
@@ -798,7 +987,7 @@ export class ZapretComponent {
   /** Чужие копии winws: те, что живут в системе, но не наши. */
   private async strangeWinws(): Promise<number[]> {
     const own = this.ownPids()
-    const pids = await pidsByName('winws')
+    const pids = await winwsPids()
     return pids.filter((pid) => !own.has(pid))
   }
 
@@ -807,7 +996,7 @@ export class ZapretComponent {
    */
   private async filterState(): Promise<{ pids: number[]; state: ServiceState }> {
     const own = this.ownPids()
-    const pids = (await pidsByName('winws')).filter((pid) => !own.has(pid))
+    const pids = (await winwsPids()).filter((pid) => !own.has(pid))
     const states = await Promise.all(WINDIVERT_SERVICES.map((name) => queryService(name)))
     return { pids, state: states.find(holdsFilter) ?? 'NOT_FOUND' }
   }
@@ -842,24 +1031,35 @@ export class ZapretComponent {
    * остановке: следующий запуск начинается на чистом фильтре, а не надеется
    * на повторы, каждый из которых стоит секунды и показывает ошибку.
    */
+  /**
+   * Чинит фильтр WinDivert: убирает владельцев, снимает службу, ждёт.
+   *
+   * Один и тот же вызов и после остановки, и перед запуском: застрявший
+   * драйвер ломает оба случая одинаково. Если служба не останавливается,
+   * убирается и сама запись — иначе застрявший драйвер держит свои объекты в
+   * ядре до перезагрузки, и WinDivert не может ни открыть фильтр, ни поставить
+   * драйвер заново.
+   */
+  private async repairFilter(why: string): Promise<boolean> {
+    const before = await this.filterState()
+    this.log(
+      `фильтр WinDivert занят ${why} (служба ${before.state}, копий winws: ${before.pids.length}) — чиню`
+    )
+    const freed = await releaseWinDivert(this.ownPids(), { stopTimeoutMs: 4000, settleMs: 3000 })
+    for (const step of freed.steps) this.log(step)
+    const after = await this.waitForFilterFree(FILTER_RELEASE_WAIT_MS)
+    this.log(
+      after.free
+        ? `фильтр WinDivert свободен через ${after.waited} мс`
+        : `фильтр WinDivert не отдали: служба ${freed.state}`
+    )
+    return after.free
+  }
+
   private async releaseAfterStop(): Promise<void> {
     const quick = await this.waitForFilterFree(FILTER_POLL_MS)
     if (quick.free) return
-    const before = await this.filterState()
-    this.log(
-      `фильтр WinDivert занят после остановки (служба ${before.state}, копий winws: ${before.pids.length}) — снимаю службу драйвера`
-    )
-    // Удалять службу нельзя: до тех пор, пока ядро не отдаст объекты, запись
-    // остаётся «на удаление» (service marked for deletion), и создать её
-    // заново уже не выйдет — обход не поднимется до перезагрузки компьютера.
-    await releaseWinDivert(this.ownPids(), { stopTimeoutMs: 3000, settleMs: 2000 })
-    const after = await this.waitForFilterFree(FILTER_RELEASE_WAIT_MS)
-    if (after.free) {
-      this.log(`фильтр WinDivert отпустил через ${after.waited} мс`)
-    } else {
-      const stuck = await this.filterState()
-      this.log(`фильтр WinDivert не отдали: служба ${stuck.state}, копий winws: ${stuck.pids.length}`)
-    }
+    await this.repairFilter('после остановки')
   }
 
   private async spawnWinws(parsed: { exe: string; args: string[] }): Promise<{ ok: boolean; reason: string }> {
@@ -996,10 +1196,28 @@ export class ZapretComponent {
       return { ok: false, reason: this.reason }
     }
 
+    // Фильтр чиним до запуска, а не после первого провала. Если драйвер
+    // застрял ещё в прошлой сессии (программу закрыли, едва она погасила
+    // winws), первый winws всё равно упрётся в него: загрузит списки, дойдёт
+    // до открытия фильтра и выйдет с кодом 10. Раньше на это уходили все
+    // четыре попытки, и человек видел «занят прежней копией» на чистой машине.
+    const beforeStart = await this.filterState()
+    if (beforeStart.pids.length === 0 && holdsFilter(beforeStart.state)) {
+      // Чужой обход живёт на том же драйвере: снимать драйвер под ним нельзя,
+      // это его работа, а не наша помеха.
+      const alien = await pidsByName('goodbyedpi')
+      if (alien.length > 0) {
+        this.log(`фильтр держит чужой обход (goodbyedpi, PID ${alien.join(', ')}) — драйвер не трогаю`)
+      } else {
+        await this.repairFilter('до запуска')
+      }
+    }
+
     try {
       this.ensureUserLists()
       this.applyGameFilter()
       this.applyIpsetMode()
+      this.applyYoutubeWs()
     } catch (error) {
       this.reason = error instanceof Error ? error.message : String(error)
       this.log(this.reason)
@@ -1068,6 +1286,7 @@ export class ZapretComponent {
       released = true
       this.log('фильтр WinDivert занят службой драйвера — снимаю её')
       const freed = await releaseWinDivert(this.ownPids(), { stopTimeoutMs: 4000, settleMs: 3000 })
+      for (const step of freed.steps) this.log(step)
       this.log(
         freed.freed
           ? `фильтр WinDivert освобождён (снято копий winws: ${freed.killed.length})`
@@ -1127,6 +1346,7 @@ export class ZapretComponent {
       gameUdpRange: z.gameUdpRange,
       ipsetMode: z.ipsetMode,
       ipsetState: this.ipsetState(),
+      youtubeWs: z.youtubeWs,
       lists: this.listFiles(),
       reason: this.reason,
       serviceState: null,
@@ -1147,7 +1367,7 @@ export class ZapretComponent {
 
   /** Доступен ли порт для пробного запуска: нет ли чужого winws. */
   async foreignWinws(): Promise<number[]> {
-    const pids = await pidsByName('winws')
+    const pids = await winwsPids()
     return pids.filter((pid) => !this.ownPids().has(pid))
   }
 }

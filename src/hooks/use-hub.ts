@@ -227,6 +227,11 @@ export function useTgws() {
  */
 export function useDiagnostics() {
   const [results, setResults] = useState<Record<string, DiagnosticsTargetResult[]>>({})
+  // Поколение результатов: растёт с каждым завершённым прогоном. По нему
+  // панель лучшей стратегии отличает «её уже закрыли» от «это новый прогон»:
+  // имена победителей могут совпадать, а закрывать новую панель за человека
+  // нельзя.
+  const [generation, setGeneration] = useState(0)
   const [busy, setBusy] = useState(false)
   const [strategy, setStrategy] = useState<string | null>(null)
   const [done, setDone] = useState(0)
@@ -242,7 +247,10 @@ export function useDiagnostics() {
       setTotal(value.total)
     })
     const offProgress = window.hub.on('strategy:progress', (payload) => {
+      // Новые результаты — новое поколение: панель лучшей, которую человек
+      // закрыл крестиком, относится к прошлому прогону, а не к этому.
       setResults((prev) => ({ ...prev, [payload.strategy]: payload.results }))
+      setGeneration((value) => value + 1)
     })
     const offTick = window.hub.on('diagnostics:progress', (payload) => {
       setBusy(true)
@@ -270,7 +278,7 @@ export function useDiagnostics() {
     setResults((prev) => ({ ...prev, [name]: value }))
   }, [])
 
-  return { results, busy, strategy, done, total, merge }
+  return { results, busy, strategy, done, total, merge, generation }
 }
 
 /**

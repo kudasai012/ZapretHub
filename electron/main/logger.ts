@@ -19,7 +19,14 @@ const LOG_BACKUPS = 2
  * вырастает до сотен мегабайт: он лежит в папке программы, занимает диск и
  * не открывается ни одним блокнотом.
  */
+/**
+ * Предел для журнала компонента, после которого он обрезается с хвоста:
+ * старое выкидывается, свежее остаётся. Это не ротация: отдельного файла
+ * zapret.log.1 больше нет — второй файл только путал: в нём оказывалось как
+ * раз то, за чем человек открывал журнал.
+ */
 const MAX_COMPONENT_BYTES = 2 * 1024 * 1024
+const KEEP_COMPONENT_BYTES = MAX_COMPONENT_BYTES / 2
 
 export class Logger {
   private readonly file: string
@@ -48,10 +55,35 @@ export class Logger {
   writeTo(name: string, line: string): void {
     try {
       const target = path.join(LOGS_DIR, name)
-      this.rotate(target, MAX_COMPONENT_BYTES, 1)
+      this.trimComponent(target)
       fs.appendFileSync(target, `${line}\n`, 'utf8')
     } catch {
       /* см. выше */
+    }
+  }
+
+  /**
+   * Держит журнал компонента в пределах MAX_COMPONENT_BYTES без второго
+   * файла: перерос — первая половина выкидывается, важное (свежее) остаётся
+   * на том же месте, в том же zapret.log.
+   *
+   * Пара рядом лежащих zapret.log и zapret.log.1 ничего, кроме вопроса «а
+   * куда смотреть», не давала: нужная строка была то в одном, то в другом.
+   * Раньше обрезка шла от начала сессии, и остаться без свежего журнала было
+   * нельзя — только без старого.
+   */
+  private trimComponent(target: string): void {
+    try {
+      if (!fs.existsSync(target)) return
+      if (fs.statSync(target).size <= MAX_COMPONENT_BYTES) return
+      const whole = fs.readFileSync(target, 'utf8')
+      // Обрезаем по границе строки: половина строки в начале файла читается
+      // как битая запись и сбивает с толку.
+      const cut = whole.slice(-KEEP_COMPONENT_BYTES)
+      const firstBreak = cut.indexOf('\n')
+      fs.writeFileSync(target, cut.slice(firstBreak < 0 ? 0 : firstBreak + 1), 'utf8')
+    } catch {
+      /* не смогли — пишем дальше, файл просто ещё подрастёт */
     }
   }
 

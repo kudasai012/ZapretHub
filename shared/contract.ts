@@ -21,7 +21,6 @@ export interface GeneralSettings {
    * переключателя нет, поэтому и поля в настройках нет.
    */
   minimizeToTray: boolean
-  startMinimized: boolean
   sidebarCollapsed: boolean
   checkUpdatesOnStart: boolean
   stopComponentsOnQuit: boolean
@@ -46,6 +45,12 @@ export interface ZapretSettings {
   gameTcpRange: string
   gameUdpRange: string
   ipsetMode: 'loaded' | 'none' | 'any'
+  /**
+   * Режим YouTube WS из service.bat пакета 2.0: отдельный профиль с wssize
+   * для googlevideo. Храним у себя, и при установке пишем в
+   * utils/youtube_ws.enabled — так его видит и service.bat из пакета.
+   */
+  youtubeWs: 'disabled' | 'ws-fake' | 'ws-disorder' | 'ws-disorder2'
   diagTargets: string[]
   /**
    * Разрешить правку целей диагностики.
@@ -55,6 +60,8 @@ export interface ZapretSettings {
    * ни при чём. Правку открываем только осознанно.
    */
   editTargets: boolean
+  /** Своя стратегия (custom.bat): вкладка и пункт в списке стратегий. */
+  customBat: boolean
 }
 
 export interface TgwsSettings {
@@ -101,6 +108,7 @@ export interface ZapretState {
   gameUdpRange: string
   ipsetMode: ZapretSettings['ipsetMode']
   ipsetState: 'loaded' | 'none' | 'any'
+  youtubeWs: ZapretSettings['youtubeWs']
   lists: string[]
   reason: string
   serviceState: string | null
@@ -183,6 +191,12 @@ export interface ComponentVersion {
   known: boolean
   /** Есть ли что обновлять. */
   hasUpdate: boolean
+}
+
+/** Релиз компонента для выбора версии: тег без v и когда вышел. */
+export interface ComponentRelease {
+  tag: string
+  publishedAt: string
 }
 
 export interface AppUpdateInfo {
@@ -290,9 +304,13 @@ export interface HubApi {
     setStrategy(name: string): Promise<ZapretState>
     setGameFilter(patch: { mode?: string; tcp?: string; udp?: string }): Promise<ZapretState>
     setIpsetMode(mode: string): Promise<ZapretState>
+    setYoutubeWs(mode: string): Promise<ZapretState>
     lists(): Promise<string[]>
     readList(name: string): Promise<string>
     writeList(name: string, text: string): Promise<string[]>
+    /** Своя стратегия (custom.bat): прочитать файл и перезаписать его. */
+    readCustomBat(): Promise<string>
+    writeCustomBat(text: string): Promise<{ ok: boolean; message: string }>
     commandLine(name?: string): Promise<string>
     removeService(): Promise<{ ok: boolean; message: string }>
   }
@@ -360,6 +378,12 @@ export interface HubApi {
     /** Проверяет обновления. force — проверить, даже если срок не вышел. */
     check(force: boolean): Promise<{ checked: UpdateInfo[]; versions: ComponentVersion[] }>
     apply(key: ComponentKey): Promise<{ ok: boolean; message: string }>
+    /** Список версий компонента на GitHub — для выбора вручную. Страница — 20 штук. */
+    versions(key: ComponentKey, page?: number): Promise<ComponentRelease[]>
+    /** Точный поиск версии по тегу — когда в списке её ещё не видно. */
+    findVersion(key: ComponentKey, tag: string): Promise<ComponentRelease | null>
+    /** Ставит выбранную человеком версию (откат или переход). */
+    installVersion(key: ComponentKey, tag: string): Promise<{ ok: boolean; message: string }>
   }
 
   appUpdate: {
@@ -375,7 +399,7 @@ export interface HubApi {
      * Вместе с ответом уходит путь: если проводник не открылся, окно ошибки
      * покажет и причину, и ту самую папку, которую искали.
      */
-    openPath(target: 'components' | 'logs'): Promise<{ ok: boolean; path: string; reason: string }>
+    openPath(target: 'components' | 'logs' | 'zapret'): Promise<{ ok: boolean; path: string; reason: string }>
     openUrl(url: string): Promise<{ ok: boolean }>
   }
 

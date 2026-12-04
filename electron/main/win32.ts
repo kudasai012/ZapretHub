@@ -324,6 +324,22 @@ export async function pidsByName(image: string, fresh = false): Promise<number[]
 }
 
 /**
+ * Имена процессов winws.
+ *
+ * С пакета 2.0.0 zapret переехал на ядро zapret2, и его бинарник называется
+ * winws2.exe. Искать только «winws» значит не увидеть новую копию: программа
+ * решит, что фильтр никто не держит, и поднимет второй процесс поверх живого
+ * — ту самую драку за фильтр, которую мы здесь и гасим.
+ */
+export const WINWS_IMAGES = ['winws', 'winws2']
+
+/** PID всех копий winws независимо от поколения ядра. */
+export async function winwsPids(fresh = false): Promise<number[]> {
+  const lists = await Promise.all(WINWS_IMAGES.map((image) => pidsByName(image, fresh)))
+  return [...new Set(lists.flat())]
+}
+
+/**
  * Гасит дерево процессов: taskkill /T /F добивает и распакованные копии.
  *
  * Дерево перебирать не нужно — taskkill /T гасит его сам. Раньше перед этим
@@ -395,6 +411,58 @@ export async function killOrphanGuardians(key: string): Promise<number[]> {
 }
 
 /**
+ * Путь к файлу драйвера из записи службы.
+ *
+ * `sc qc` печатает названия полей на языке системы (на русской Windows это
+ * «ИМЯ_ДВОИЧНОГО_ФАЙЛА»), поэтому спрашиваем реестр: имена значений в нём не
+ * переводятся никогда.
+ */
+async function serviceImagePath(name: string): Promise<string | null> {
+  const key = `HKLM\\SYSTEM\\CurrentControlSet\\Services\\${name}`
+  const out = await run('reg', ['query', key, '/v', 'ImagePath'], 8000)
+  if (out.code !== 0) return null
+  const match = /ImagePath\s+REG_\w+\s+(.+)/i.exec(out.stdout)
+  return match ? normalizeDriverPath(match[1].trim()) : null
+}
+
+/** Путь из реестра в обычный: `\??\C:\...`, `\SystemRoot\...`. */
+export function normalizeDriverPath(value: string): string {
+  const systemRoot = process.env.SystemRoot ?? 'C:\\Windows'
+  return value
+    .replace(/^\\\?\?\\/i, '')
+    .replace(/^\\SystemRoot\\/i, `${systemRoot}\\`)
+    .replace(/^SystemRoot\\/i, `${systemRoot}\\`)
+}
+
+/**
+ * Убирает запись службы драйвера.
+ *
+ * `sc delete` отвещает ошибкой 1072 («служба уже помечена к удалению») и
+ * тогда, когда удаление и правда не прошло: запись держится, пока живы
+ * описатели. Поэтому повторяем — на практике проходит со второй-третьей
+ * попытки, и проверяем по факту, а не по коду возврата.
+ */
+async function deleteServiceRecord(name: string): Promise<boolean> {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    await run('sc', ['delete', name], 8000)
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    if ((await queryService(name)) === 'NOT_FOUND') return true
+  }
+  return (await queryService(name)) === 'NOT_FOUND'
+}
+
+/** Ждёт, пока ни одна служба драйвера не держит фильтр. */
+async function waitServiceFree(budgetMs: number): Promise<ServiceState> {
+  const until = Date.now() + budgetMs
+  for (;;) {
+    const states = await Promise.all(WINDIVERT_SERVICES.map((name) => queryService(name)))
+    const state = states.find(holdsFilter) ?? 'NOT_FOUND'
+    if (!holdsFilter(state) || Date.now() >= until) return state
+    await new Promise((resolve) => setTimeout(resolve, 500))
+  }
+}
+
+/**
  * Освобождает фильтр WinDivert, занятый прежней копией winws.
  *
  * Порядок обратен тому, что напрашивается. Сначала гасим все копии winws:
@@ -402,26 +470,33 @@ export async function killOrphanGuardians(key: string): Promise<number[]> {
  * драйвера — и только потом ждём, пока ядро отдаст фильтр: оно делает это не
  * в ту же миллисекунду, когда убит последний владелец.
  *
- * Удаление службы само по себе ничего не меняет: запись уходит из реестра, а
- * загруженный драйвер остаётся в ядре и фильтр не отдаёт. Раньше программа
- * делала ровно это и честно рапортовала «WinDivert удалён», хотя в системе не
- * менялось ничего — человек нажимал «починить», видел «Готово» и ту же самую
- * ошибку при запуске.
+ * Дальше — главное. Если служба не останавливается (STOP_PENDING и вечное
+ * «The object is referenced by other objects so cannot be deleted»), одного
+ * ожидания мало: застрявший драйвер держит свои объекты в ядре, пока жива его
+ * запись. Запись надо убрать — тогда система выгружает драйвер, а WinDivert
+ * ставит службу заново при следующем открытии фильтра, уже чистую. Именно так
+ * эту ошибку и лечат в самом zapret (`sc stop` + `sc delete`).
+ *
+ * Удалять запись на ровном месте по-прежнему нельзя: пока ядро не отдало
+ * объекты, она остаётся «на удаление» (ошибка 1072), и создать её заново уже
+ * не выйдет. Поэтому удаление — только как крайний шаг, когда служба и правда
+ * застряла, и только с проверкой по факту.
  */
 export async function releaseWinDivert(
   ownPids: Set<number> = new Set<number>(),
-  options: { stopTimeoutMs?: number; settleMs?: number; removeService?: boolean } = {}
-): Promise<{ freed: boolean; killed: number[]; state: ServiceState }> {
+  options: { stopTimeoutMs?: number; settleMs?: number } = {}
+): Promise<{ freed: boolean; killed: number[]; state: ServiceState; steps: string[] }> {
   const stopTimeout = options.stopTimeoutMs ?? 8000
   const settle = options.settleMs ?? 5000
-  if (!IS_WINDOWS) return { freed: true, killed: [], state: 'NOT_FOUND' }
+  const steps: string[] = []
+  if (!IS_WINDOWS) return { freed: true, killed: [], state: 'NOT_FOUND', steps }
   const killed: number[] = []
 
-  // 1. Чужие копии winws.exe: они и есть владельцы фильтра.
+  // 1. Чужие копии winws: они и есть владельцы фильтра.
   const deadline = Date.now() + settle
   for (;;) {
     // Свежий снимок: только что погасили, и система должна это показать.
-    const foreign = (await pidsByName('winws', true)).filter((pid) => !ownPids.has(pid))
+    const foreign = (await winwsPids(true)).filter((pid) => !ownPids.has(pid))
     if (foreign.length === 0 || Date.now() >= deadline) break
     for (const pid of foreign) {
       const result = await run('taskkill', ['/PID', String(pid), '/T', '/F'], 8000)
@@ -430,31 +505,42 @@ export async function releaseWinDivert(
     await new Promise((resolve) => setTimeout(resolve, 400))
   }
 
-  // 2. Служба драйвера: без этого старый драйвер остаётся в ядре даже тогда,
-  //    когда процессов-владельцев уже нет.
-  //
-  //    Удаляем службу только когда об этом попросили отдельно. В горячем
-  //    пути удаление вредно: пока ядро не отдаст объекты драйвера, запись
-  //    остаётся «на удаление» (service marked for deletion, ошибка 1072), и
-  //    создать службу заново уже нельзя — WinDivertOpen не может ни открыть,
-  //    ни поставить драйвер, и обход не поднимается до перезагрузки. Такое
-  //    удаление и делало ошибку занятого фильтра вечной.
+  // 2. Запись, которая указывает на несуществующий файл драйвера.
+  //    WinDivert убирает службу только после удачного запуска, поэтому запись
+  //    от удалённой папки или чужой программы живёт вечно и ломает все
+  //    следующие запуски — даже когда рядом с winws лежит исправный драйвер.
   for (const name of WINDIVERT_SERVICES) {
-    await run('net', ['stop', name], stopTimeout)
-    await run('sc', ['stop', name], stopTimeout)
-    if (options.removeService) await run('sc', ['delete', name], stopTimeout)
+    const image = await serviceImagePath(name)
+    if (!image || fs.existsSync(image)) continue
+    steps.push(`служба ${name} указывает на отсутствующий файл ${image} — убираю запись`)
+    await deleteServiceRecord(name)
   }
 
-  // 3. Ждём, пока служба действительно отпустит фильтр, а не обещает это.
-  let state: ServiceState = 'NOT_FOUND'
-  const until = Date.now() + settle
-  for (;;) {
-    const states = await Promise.all(WINDIVERT_SERVICES.map((name) => queryService(name)))
-    state = states.find(holdsFilter) ?? 'NOT_FOUND'
-    if (!holdsFilter(state) || Date.now() >= until) break
-    await new Promise((resolve) => setTimeout(resolve, 500))
+  // 3. Останавливаем службу драйвера.
+  for (const name of WINDIVERT_SERVICES) {
+    if ((await queryService(name)) === 'NOT_FOUND') continue
+    await run('net', ['stop', name], stopTimeout)
+    await run('sc', ['stop', name], stopTimeout)
   }
-  return { freed: !holdsFilter(state), killed, state }
+
+  // 4. Ждём, пока служба действительно отпустит фильтр, а не обещает это.
+  let state = await waitServiceFree(settle)
+
+  // 5. Застряла — снимаем запись целиком. Это и есть лечение: чистый драйвер
+  //    поднимается сам, при следующем открытии фильтра.
+  if (holdsFilter(state)) {
+    for (const name of WINDIVERT_SERVICES) {
+      if ((await queryService(name)) === 'NOT_FOUND') continue
+      steps.push(`служба ${name} застряла в состоянии ${state} — убираю запись`)
+      const removed = await deleteServiceRecord(name)
+      if (!removed) {
+        steps.push(`запись ${name} не убралась — она помечена к удалению, тут поможет только перезагрузка`)
+      }
+    }
+    state = await waitServiceFree(settle)
+  }
+
+  return { freed: !holdsFilter(state), killed, state, steps }
 }
 
 /** Включает TCP-метки времени — без них часть стратегий не работает. */
@@ -566,6 +652,17 @@ export function startedAtLogin(): boolean {
  * стартовала бы дважды. Если задачу создать не вышло (нет прав или старая
  * Windows), пишем Run, как раньше, — пусть будет хоть так.
  */
+/**
+ * Автозапуск: запись в Run запускает задачу планировщика.
+ *
+ * Раньше задача сама имела триггер «при входе», а записи в Run не было — и
+ * автозапуск был невидим в диспетчере задач: его вкладка «Автозагрузка»
+ * показывает только Run и папку «Автозагрузка», задачи планировщика — нет.
+ * Теперь наоборот: триггер — запись в Run (её видит и диспетчер, и человек),
+ * а задача без своего триггера («один раз» в давно прошедшее время) даёт
+ * права администратора без запроса UAC: schtasks /run поднимает её из
+ * обычного контекста входа в систему.
+ */
 export async function setAutostart(
   enabled: boolean,
   exePath: string,
@@ -575,31 +672,44 @@ export async function setAutostart(
   const command = `"${exePath}"${args ? ` ${args}` : ''}`
   if (!enabled) {
     await run('schtasks', ['/delete', '/tn', TASK_NAME, '/f'])
-    const removed = await run('reg', ['delete', RUN_KEY, '/v', RUN_VALUE, '/f'])
-    return removed.code === 0
+    await run('reg', ['delete', RUN_KEY, '/v', RUN_VALUE, '/f'])
+    // Проверяем фактом, а не кодами возврата: запись от прежней версии могла
+    // остаться — и тогда программа стартует при выключенном тумблере.
+    return !(await autostartEnabled())
   }
-  await run('reg', ['delete', RUN_KEY, '/v', RUN_VALUE, '/f'])
   const task = await run(
     'schtasks',
-    ['/create', '/tn', TASK_NAME, '/tr', command, '/sc', 'onlogon', '/rl', 'highest', '/f'],
+    // Триггер «один раз в 00:00» сегодня уже прошёл, поэтому сама задача
+    // никогда не стартует — её запускает запись в Run через schtasks /run.
+    ['/create', '/tn', TASK_NAME, '/tr', command, '/sc', 'once', '/st', '00:00', '/rl', 'highest', '/f'],
     20000
   )
-  if (task.code === 0) return true
-  const fallback = await run(
-    'reg',
-    ['add', RUN_KEY, '/v', RUN_VALUE, '/t', 'REG_SZ', '/d', command, '/f']
-  )
-  return fallback.code === 0
+  if (task.code !== 0) {
+    // Задача не создалась — как раньше: прямая запись в Run. Прав
+    // администратора при входе не будет, но автозапуск останется.
+    const fallback = await run(
+      'reg',
+      ['add', RUN_KEY, '/v', RUN_VALUE, '/t', 'REG_SZ', '/d', command, '/f']
+    )
+    return fallback.code === 0
+  }
+  const schtasks = `${process.env.SystemRoot ?? 'C:\\Windows'}\\System32\\schtasks.exe`
+  const marker = await run('reg', [
+    'add', RUN_KEY, '/v', RUN_VALUE, '/t', 'REG_SZ',
+    '/d', `"${schtasks}" /run /tn "${TASK_NAME}"`, '/f'
+  ])
+  return marker.code === 0
 }
 
 export async function autostartEnabled(): Promise<boolean> {
   if (!IS_WINDOWS) return false
-  // Задача — основной способ; запись в Run осталась у тех, у кого задача не
-  // создалась, и её тоже считаем автозапуском.
+  // Триггер — запись в Run: без неё задача сама не стартует. Задачу тоже
+  // считаем: у установок эпохи 1.0.9 она была сама триггером, и до сверки
+  // при старте автозапуск обязан читаться как включённый.
+  const marker = await run('reg', ['query', RUN_KEY, '/v', RUN_VALUE])
+  if (marker.code === 0) return true
   const task = await run('schtasks', ['/query', '/tn', TASK_NAME])
-  if (task.code === 0) return true
-  const result = await run('reg', ['query', RUN_KEY, '/v', RUN_VALUE])
-  return result.code === 0
+  return task.code === 0
 }
 
 // --------------------------------------------------------------- сеть

@@ -28,7 +28,8 @@ import {
   removeService,
   run,
   tcpTimestampsOpt,
-  timestampsOn
+  timestampsOn,
+  winwsPids as winwsProcessPids
 } from './win32'
 import type { BrowserDoh } from './browsers'
 import { scanBrowsers } from './browsers'
@@ -336,7 +337,8 @@ export async function collectFacts(): Promise<SysFacts> {
       queryService('zapret'),
       tcpTimestampsOpt(),
       pidsByName('AdguardSvc'),
-      pidsByName('winws'),
+      // Обе эпохи бинарника: winws.exe у пакетов 1.x, winws2.exe у 2.0+.
+      winwsProcessPids(),
       powershell(dohScript, 25000)
     ])
 

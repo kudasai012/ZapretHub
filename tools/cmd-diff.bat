@@ -39,6 +39,12 @@ def --wf-udp=443
 node "%~dp0cmd-argv.js" case=8 --quoted="a^b" --escaped-quote=a^"b
 node "%~dp0cmd-argv.js" case=9 --caret=a^^b --space=one^ two
 node "%~dp0cmd-argv.js" case=10 --game=%GameFilterTCP% --udp=%GameFilterUDP%
+node "%~dp0cmd-argv.js" case=11 --lua-init=@"%LISTS%blobs.lua" --payload=quic_initial
+rem A caret line, then an EMPTY line, then more flags: cmd keeps reading the
+rem same command past the blank line (the 2.0 presets are written this way).
+node "%~dp0cmd-argv.js" case=12 --first=1 ^
+
+--second=2
 endlocal
 
 rem --------------------------------------------------------------------

@@ -13,6 +13,7 @@ import { app, shell } from 'electron'
 import type {
   AppUpdateInfo,
   ComponentKey,
+  ComponentRelease,
   ComponentVersion,
   UpdateInfo,
   UpdateProgress
@@ -102,6 +103,62 @@ async function latestRelease(repo: string): Promise<GitHubRelease | null> {
     logger.write(`[updater] не удалось получить релиз ${repo}: ${String(error)}`)
     return null
   }
+}
+
+/** Релиз по точному тегу: нужен, когда человек выбрал версию сам. */
+async function releaseByTag(repo: string, tag: string): Promise<GitHubRelease | null> {
+  try {
+    const release = await github<GitHubRelease>(
+      `/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`
+    )
+    if (!release?.tag_name || !Array.isArray(release.assets)) return null
+    return release
+  } catch (error) {
+    logger.write(`[updater] не удалось получить релиз ${repo}@${tag}: ${String(error)}`)
+    return null
+  }
+}
+
+/**
+ * Версии компонента для выбора: последние 20 релизов с файлами.
+ *
+ * Релиз без файлов пропускаем: ставить из него нечего, и строка-пустышка в
+ * списке только сбивала бы. Тег возвращаем без v — версии в программе
+ * сравниваются и показываются именно так.
+ */
+export async function listComponentVersions(key: ComponentKey, page = 1): Promise<ComponentRelease[]> {
+  try {
+    const releases = await github<GitHubRelease[]>(`/repos/${REPOS[key]}/releases?per_page=20&page=${page}`)
+    if (!Array.isArray(releases)) return []
+    return releases
+      .filter((release) => release?.tag_name && Array.isArray(release.assets) && release.assets.length > 0)
+      .map((release) => ({
+        tag: release.tag_name.replace(/^v/, ''),
+        publishedAt: typeof release.published_at === 'string' ? release.published_at : ''
+      }))
+  } catch (error) {
+    logger.write(`[updater] не удалось получить список версий ${REPOS[key]}: ${String(error)}`)
+    return []
+  }
+}
+
+/**
+ * Точный поиск версии по тегу: человек вводит «2.0.0» или «v2.0.0», а релиз
+ * может называться и так, и так — пробуем оба написания.
+ */
+export async function findComponentVersion(key: ComponentKey, tag: string): Promise<ComponentRelease | null> {
+  const wanted = tag.trim().replace(/^v/, '')
+  if (!wanted) return null
+  for (const candidate of [wanted, `v${wanted}`]) {
+    const release = await releaseByTag(REPOS[key], candidate)
+    if (release && Array.isArray(release.assets) && release.assets.length > 0) {
+      return {
+        tag: release.tag_name.replace(/^v/, ''),
+        publishedAt: typeof release.published_at === 'string' ? release.published_at : ''
+      }
+    }
+  }
+  return null
 }
 
 /**
@@ -272,6 +329,42 @@ export async function applyComponentUpdate(
   zapret: ZapretComponent,
   tgws: TgWsComponent
 ): Promise<{ ok: boolean; message: string }> {
+  report(key, 0, 'download', 'ищу релиз')
+  const release = await latestRelease(REPOS[key])
+  if (!release) {
+    report(key, 0, 'error', 'не удалось получить список файлов релиза')
+    return { ok: false, message: 'не удалось получить список файлов релиза' }
+  }
+  return installComponentRelease(key, release, zapret, tgws)
+}
+
+/**
+ * Ставит конкретную версию, которую человек выбрал сам: откат после плохого
+ * релиза или переход на новую мажорную раньше, чем её отметили «последней».
+ * Путь установки общий с обновлением — только релиз ищем по тегу.
+ */
+export async function installComponentVersion(
+  key: ComponentKey,
+  tag: string,
+  zapret: ZapretComponent,
+  tgws: TgWsComponent
+): Promise<{ ok: boolean; message: string }> {
+  report(key, 0, 'download', `ищу релиз ${tag}`)
+  const release = await releaseByTag(REPOS[key], tag)
+  if (!release) {
+    report(key, 0, 'error', `релиз ${tag} не найден`)
+    return { ok: false, message: `релиз ${tag} не найден` }
+  }
+  return installComponentRelease(key, release, zapret, tgws)
+}
+
+/** Общий путь «обновить» и «поставить выбранную версию»: стоп, загрузка, подмена. */
+async function installComponentRelease(
+  key: ComponentKey,
+  release: GitHubRelease,
+  zapret: ZapretComponent,
+  tgws: TgWsComponent
+): Promise<{ ok: boolean; message: string }> {
   const component = key === 'zapret' ? zapret : tgws
   // Обновляем туда, где пакет действительно лежит: иначе для пакета в папке
   // с другим именем свежая версия легла бы рядом, а программа продолжала бы
@@ -285,12 +378,7 @@ export async function applyComponentUpdate(
     if (!stopped.ok) return { ok: false, message: 'не удалось остановить компонент' }
   }
 
-  say(0, 'download', 'ищу релиз')
-  const release = await latestRelease(REPOS[key])
-  if (!release) {
-    say(0, 'error', 'не удалось получить список файлов релиза')
-    return { ok: false, message: 'не удалось получить список файлов релиза' }
-  }
+  say(2, 'download', release.tag_name)
 
   // архив обновления: zip для zapret; у tg-ws-proxy архива нет вовсе
   const files = assets(release)
@@ -328,6 +416,11 @@ export async function applyComponentUpdate(
     // убрал, возвращаются. Поэтому возвращаем человеку именно его файлы, а
     // новые списки релиза кладём рядом с ними.
     const savedLists = new Map<string, string>()
+    // Своя стратегия тоже человекова собственность: обновление приносит
+    // стандартные батники релиза, но custom.bat в нём никогда не лежит, и
+    // после замены папки файл просто пропадал вместе со всем, что человек в
+    // него написал, — а выбранная стратегия указывала на несуществующее.
+    let savedCustom: string | null = null
     if (key === 'zapret') {
       for (const name of zapret.listFiles()) {
         try {
@@ -335,6 +428,11 @@ export async function applyComponentUpdate(
         } catch {
           /* нечитаемый список не помеха */
         }
+      }
+      try {
+        savedCustom = zapret.readCustomBat()
+      } catch {
+        savedCustom = null
       }
     }
 
@@ -376,6 +474,14 @@ export async function applyComponentUpdate(
         }
       }
       logger.write(`[updater] списки zapret возвращены на место: ${savedLists.size} файлов`)
+      if (savedCustom !== null) {
+        try {
+          zapret.writeCustomBat(savedCustom)
+          logger.write('[updater] custom.bat возвращён на место')
+        } catch {
+          /* не записалось — файл соберётся по шаблону при первой правке */
+        }
+      }
     }
 
     fs.rmSync(archive, { force: true })

@@ -38,8 +38,11 @@ import {
   checkComponents,
   componentVersions,
   applyAppUpdate,
-  applyComponentUpdate
-, reinstallApp
+  applyComponentUpdate,
+  findComponentVersion,
+  installComponentVersion,
+  listComponentVersions,
+  reinstallApp
 } from './updater'
 import type { BrowserId } from './browsers'
 import { BROWSER_NAMES, DOH_PROVIDERS, applyBrowsersDoh } from './browsers'
@@ -139,6 +142,17 @@ export function registerIpc(): void {
     if (patch && typeof patch === 'object' && 'autostart' in patch) {
       void setAutostart(saved.autostart.enabled, process.execPath).catch(() => {})
     }
+    // Своя стратегия: включают тумблер — custom.bat должен уже лежать в
+    // пакете, чтобы и вкладка, и список стратегий увидели его сразу.
+    const zapretPatch =
+      patch && typeof patch === 'object' ? (patch as { zapret?: Record<string, unknown> }).zapret : undefined
+    if (zapretPatch && zapretPatch.customBat === true) {
+      try {
+        services.zapret.ensureCustomBat()
+      } catch {
+        /* пакет не установлен — файл появится при установке */
+      }
+    }
     broadcastAll()
     // Интерфейс мог не быть тем, кто менял настройки: пусть узнает сам.
     emit('config:changed', saved)
@@ -151,9 +165,27 @@ export function registerIpc(): void {
   // ---------------------------------------------------------------- zapret
   ipcMain.handle('zapret:snapshot', () => services.zapret.snapshot())
 
+  /**
+   * Сохранить конфиг и сказать об этом интерфейсу.
+   *
+   * Почему отдельный помощник: config:save — не единственный путь, меняющий
+   * конфиг. Выбор стратегии, фильтры, цели диагностики и настройки tgws
+   * пишут configStore напрямую, и без config:changed остальные окна жили со
+   * старой копией: на Главной в проверке стратегии оставалось имя, которое
+   * человек сменил минуту назад. Событие здесь — не дубль: оно для тех, кто
+   * менял конфиг не своими руками.
+   *
+   * Нарочно НЕ зовётся из прогона стратегий: тот переключает стратегию
+   * временно, на каждом шаге, и интерфейс мигал бы чужими именами.
+   */
+  const saveConfig = (): void => {
+    configStore.save()
+    emit('config:changed', configStore.get())
+  }
+
   ipcMain.handle('zapret:setStrategy', (_event, name: string) => {
     configStore.get().zapret.strategy = name
-    configStore.save()
+    saveConfig()
     const snapshot = services.zapret.snapshot()
     emit('zapret:state', snapshot)
     return snapshot
@@ -164,7 +196,7 @@ export function registerIpc(): void {
     if (typeof patch.mode === 'string') z.gameMode = patch.mode as typeof z.gameMode
     if (typeof patch.tcp === 'string') z.gameTcpRange = patch.tcp
     if (typeof patch.udp === 'string') z.gameUdpRange = patch.udp
-    configStore.save()
+    saveConfig()
     const snapshot = services.zapret.snapshot()
     emit('zapret:state', snapshot)
     return snapshot
@@ -172,7 +204,16 @@ export function registerIpc(): void {
 
   ipcMain.handle('zapret:setIpsetMode', (_event, mode: string) => {
     services.zapret.applyIpsetMode(mode)
-    configStore.save()
+    saveConfig()
+    const snapshot = services.zapret.snapshot()
+    emit('zapret:state', snapshot)
+    return snapshot
+  })
+
+  ipcMain.handle('zapret:setYoutubeWs', (_event, mode: string) => {
+    configStore.get().zapret.youtubeWs = mode as never
+    services.zapret.applyYoutubeWs(mode)
+    saveConfig()
     const snapshot = services.zapret.snapshot()
     emit('zapret:state', snapshot)
     return snapshot
@@ -185,6 +226,14 @@ export function registerIpc(): void {
     return services.zapret.listFiles()
   })
   ipcMain.handle('zapret:commandLine', (_event, name?: string) => services.zapret.commandLineDisplay(name))
+  ipcMain.handle('zapret:readCustomBat', () => services.zapret.readCustomBat())
+  ipcMain.handle('zapret:writeCustomBat', (_event, text: string) => {
+    services.zapret.writeCustomBat(text)
+    // Список стратегий мог пополниться custom.bat — рассказываем интерфейсу.
+    const snapshot = services.zapret.snapshot()
+    emit('zapret:state', snapshot)
+    return snapshot
+  })
   ipcMain.handle('zapret:removeService', async () => {
     const removed = await services.zapret.removeService()
     return removed
@@ -205,7 +254,7 @@ export function registerIpc(): void {
       const mapped = key[name]
       if (mapped) target[mapped] = value
     }
-    configStore.save()
+    saveConfig()
     const snapshot = services.tgws.snapshot()
     emit('tgws:state', snapshot)
     return snapshot
@@ -277,7 +326,7 @@ export function registerIpc(): void {
   ipcMain.handle('diagnostics:saveTargets', (_event, lines: string[]) => {
     const cleaned = lines.map((line) => line.trim()).filter((line) => line.length > 0).slice(0, 48)
     configStore.get().zapret.diagTargets = cleaned.length > 0 ? cleaned : [...DEFAULT_DIAG_TARGETS]
-    configStore.save()
+    saveConfig()
     return configStore.get().zapret.diagTargets
   })
 
@@ -358,20 +407,29 @@ export function registerIpc(): void {
    * стратегию, которой ничего не пропущено, нельзя.
    */
   ipcMain.handle('diagnostics:probeCurrent', async () => {
-    if (services.zapret.isRunning()) {
-      return { ok: true, reason: '', results: await checkAll() }
-    }
-    const started = await services.zapret.start()
-    if (!started.ok) {
-      return {
-        ok: false,
-        reason: started.reason || 'обход не запустился',
-        results: []
+    // Идёт прогон набора в Диагностике — проверка с главной ему мешает:
+    // обе гоняют один и тот же winws, и результаты обеих лгут.
+    if (sweep.busy) return { ok: false, reason: 'busy', results: [] }
+    if (probeBusy) return { ok: false, reason: 'busy', results: [] }
+    probeBusy = true
+    try {
+      if (services.zapret.isRunning()) {
+        return { ok: true, reason: '', results: await checkAll() }
       }
+      const started = await services.zapret.start()
+      if (!started.ok) {
+        return {
+          ok: false,
+          reason: started.reason || 'обход не запустился',
+          results: []
+        }
+      }
+      const results = await checkAll()
+      await services.zapret.stop()
+      return { ok: true, reason: '', results }
+    } finally {
+      probeBusy = false
     }
-    const results = await checkAll()
-    await services.zapret.stop()
-    return { ok: true, reason: '', results }
   })
 
   /** Идёт ли прогон прямо сейчас: по этому ответу экран не запускает второй. */
@@ -399,7 +457,9 @@ export function registerIpc(): void {
   ipcMain.handle(
     'diagnostics:runQueue',
     async (_event, names: string[]) => {
-      if (sweep.busy) {
+      if (sweep.busy || probeBusy) {
+        // probeBusy — с главной идёт проверка текущей стратегии: она
+        // поднимает winws, и прогон набора сейчас сбил бы её с толку.
         return { busy: true, winner: null, applied: false, results: {} }
       }
       const all = services.zapret.snapshot().strategies
@@ -412,6 +472,12 @@ export function registerIpc(): void {
       sweep.stop = false
       sweep.done = 0
       sweep.total = queue.length
+      // Работал ли обход до прогона: прогон гасит winws на каждой стратегии,
+      // и раньше после него обход просто оставался погашенным, а победитель
+      // лежал в конфиге мимо работающего обхода — на экране одно имя,
+      // работает другое. Теперь работающий обход переживает прогон: в конце
+      // поднимаем его снова, уже с победившей стратегией.
+      const wasRunning = services.zapret.isRunning()
       const results: Record<string, DiagnosticsTargetResult[]> = {}
 
       try {
@@ -431,8 +497,15 @@ export function registerIpc(): void {
         let applied = false
         if (winner) {
           configStore.get().zapret.strategy = winner
-          configStore.save()
+          saveConfig()
           applied = true
+        }
+        // Обход работал до прогона — он должен работать и после: поднимаем
+        // его с записанной стратегией (победившей или прежней, если прогон
+        // остановили до конца). Тогда надпись в интерфейсе и работающий
+        // winws снова про одно и то же.
+        if (wasRunning) {
+          await services.zapret.start()
         }
         emit('diagnostics:done', { winner, applied, results })
         broadcastAll()
@@ -540,6 +613,21 @@ export function registerIpc(): void {
     }
   })
 
+  ipcMain.handle('updates:versions', (_event, key: ComponentKey, page?: number) =>
+    listComponentVersions(key, typeof page === 'number' && page > 0 ? page : 1)
+  )
+
+  ipcMain.handle('updates:findVersion', (_event, key: ComponentKey, tag: string) =>
+    findComponentVersion(key, String(tag ?? ''))
+  )
+
+  ipcMain.handle('updates:installVersion', async (_event, key: ComponentKey, tag: string) => {
+    const result = await installComponentVersion(key, tag, services.zapret, services.tgws)
+    if (!result.ok) notice('update', `Не удалось установить версию: ${key}`, result.message)
+    broadcastAll()
+    return result
+  })
+
   ipcMain.handle('updates:apply', async (_event, key: ComponentKey) => {
     const result = await applyComponentUpdate(key, services.zapret, services.tgws)
     if (result.ok) {
@@ -569,16 +657,11 @@ export function registerIpc(): void {
   })
 
   // ---------------------------------------------------------------- прочее
-  ipcMain.handle('shell:openPath', async (_event, target: 'components' | 'logs') => {
+  ipcMain.handle('shell:openPath', async (_event, target: 'components' | 'logs' | 'zapret') => {
+    // Про успех молчим: открывшееся окно проводника — уже ответ, а всплывающее
+    // «папка открыта» только отвлекало. Про отказ говорит интерфейс: он знает,
+    // какая кнопка нажата, и показывает окно ошибки там же.
     const opened = await openInFileManager(target)
-    if (!opened.ok) {
-      notice(
-        'folder',
-        target === 'components' ? 'Не удалось открыть папку компонентов' : 'Не удалось открыть папку логов',
-        opened.reason || 'проводник не ответил',
-        opened.path
-      )
-    }
     return opened
   })
 
@@ -709,6 +792,11 @@ function failedTargets(reason: string): DiagnosticsTargetResult[] {
  * переходах между разделами. Ход дела приходит событиями, интерфейс только
  * показывает; остановить прогон можно кнопкой.
  */
+// Проверка с главной (probeCurrent) — тоже прогон: она поднимает winws и
+// меряет цели. Две проверки одновременно делят один winws и путают друг
+// друга, поэтому действует одно правило: занято — отвечаем «занято».
+let probeBusy = false
+
 const sweep = {
   busy: false,
   /** Какую стратегию проверяем прямо сейчас. */

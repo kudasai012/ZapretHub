@@ -13,13 +13,14 @@ import {
   Square,
   Zap
 } from 'lucide-react'
-import type { AppConfig, ComponentKey, ComponentSnapshot, HomeState, ZapretState } from '@shared/contract'
+import type { AppConfig, ComponentKey, ComponentSnapshot, ErrorNotice, HomeState, ZapretState } from '@shared/contract'
 import { Badge } from '@/components/ui/badge'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Separator } from '@/components/ui/separator'
 import { StatusDot, statusTone } from '@/components/status-dot'
 import { AddressAdder } from '@/components/address-adder'
+import { ErrorDialog } from '@/components/error-dialog'
 import { StrategyProbe } from '@/components/strategy-probe'
 import { cn } from '@/lib/utils'
 import { CIRCLE_CLASS, isTransitioning, stateText, verdictOf } from '@/lib/verdict'
@@ -50,6 +51,8 @@ export function HomePage({
   const t = useT(config.general.language)
   const [pending, setPending] = useState<'zapret' | 'tgws' | null>(null)
   const [busyAll, setBusyAll] = useState(false)
+  // Ошибка из строки статуса: щелчок копирует текст и открывает это окно.
+  const [crashNotice, setCrashNotice] = useState<ErrorNotice | null>(null)
 
   const zapret = home?.zapret ?? null
   const tgws = home?.tgws ?? null
@@ -153,10 +156,10 @@ export function HomePage({
    * их подробно, а тост коротко напоминает, что именно не открылось.
    */
   const openFolder = async (target: 'components' | 'logs') => {
+    // Успех молчит: открывшееся окно проводника — уже ответ. Говорим только
+    // про отказ, иначе каждое открытие папки сопровождалось тостом ни о чём.
     const result = await window.hub.shell.openPath(target)
-    if (result.ok) {
-      toast({ title: t('common.opened_folder'), description: result.path, variant: 'success' })
-    } else {
+    if (!result.ok) {
       toast({
         title: target === 'components' ? t('dash.open_components_failed') : t('dash.open_logs_failed'),
         description: result.path,
@@ -252,6 +255,7 @@ export function HomePage({
             onInstall={() => void install('zapret')}
             busy={busyAll || pending === 'zapret'}
             onNavigate={onNavigate}
+            onCrash={setCrashNotice}
           />
           <BypassCard
             config={config}
@@ -261,6 +265,7 @@ export function HomePage({
             onInstall={() => void install('tgws')}
             busy={busyAll || pending === 'tgws'}
             onNavigate={onNavigate}
+            onCrash={setCrashNotice}
           />
         </div>
       </section>
@@ -296,9 +301,13 @@ export function HomePage({
         </div>
 
         {/* Проверка выбранной стратегии — здесь, а не только в Диагностике:
-            человек хочет знать, работает ли то, что у него включено сейчас. */}
+            человек хочет знать, работает ли то, что у него включено сейчас.
+            Имя — из конфига: сохранение конфига из любого хендлера шлёт
+            config:changed, а снимок домашней страницы мог и не приехать —
+            события zapret:state она не слушает. Снимок — только запасной
+            вариант на время первой загрузки. */}
         <StrategyProbe
-          strategy={config.zapret.strategy || ''}
+          strategy={config.zapret.strategy || home?.zapretState?.strategy || ''}
           bypassRunning={zapret?.status === 'running'}
           t={t}
         />
@@ -311,6 +320,10 @@ export function HomePage({
           onRefresh={() => onRefresh?.()}
         />
       </section>
+
+      {/* Окно ошибки со строки статуса: закрывается крестиком, текст уже в
+          буфере обмена — осталось вставить его куда надо. */}
+      <ErrorDialog notice={crashNotice} onClose={() => setCrashNotice(null)} t={t} />
     </div>
   )
 }
@@ -322,7 +335,8 @@ function BypassCard({
   onToggle,
   onInstall,
   busy,
-  onNavigate
+  onNavigate,
+  onCrash
 }: {
   config: AppConfig
   snapshot: ComponentSnapshot | null
@@ -333,6 +347,8 @@ function BypassCard({
   /** Этот компонент сейчас чем-то занят: запуск, остановка или скачивание. */
   busy: boolean
   onNavigate: (page: PageKey) => void
+  /** Щелчок по ошибке в статусе: текст скопирован, теперь показать окно. */
+  onCrash: (notice: ErrorNotice) => void
 }) {
   const t = useT(config.general.language)
   if (!snapshot) return null
@@ -372,7 +388,30 @@ function BypassCard({
               кнопка «Не установлен»: нажатие скачивает его, и человеку не
               нужно идти за этим на страницу компонентов. */}
           {snapshot.installed ? (
-            <span className="truncate text-sm">{stateText(t, snapshot)}</span>
+            snapshot.status === 'crashed' && snapshot.reason.trim() ? (
+              /* Ошибка кликабельна: щелчок копирует текст (для вопроса на
+                 форум он нужен целиком) и показывает его окном — оно не
+                 исчезает само, как тост, и закрывается крестиком. */
+              <button
+                type="button"
+                title={t('home.error_hint')}
+                className="truncate text-left text-sm underline decoration-destructive/60 decoration-dotted underline-offset-4 hover:text-destructive"
+                onClick={() => {
+                  const text = stateText(t, snapshot)
+                  void navigator.clipboard?.writeText(text).catch(() => {})
+                  onCrash({
+                    source: 'start',
+                    title: t('home.by_failed'),
+                    message: text,
+                    detail: snapshot.reason.trim()
+                  })
+                }}
+              >
+                {stateText(t, snapshot)}
+              </button>
+            ) : (
+              <span className="truncate text-sm">{stateText(t, snapshot)}</span>
+            )
           ) : (
             <button
               type="button"

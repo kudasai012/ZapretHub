@@ -21,6 +21,7 @@ import {
 import type {
   AppConfig,
   ComponentKey,
+  Lang,
   ComponentVersion,
   TgwsState,
   UpdateInfo,
@@ -54,6 +55,7 @@ import { listNote, listTitle } from '@/lib/list-names'
 import { useAction, useT } from '@/hooks/use-hub'
 import { useRemembered } from '@/lib/utils'
 import { toast } from '@/hooks/use-toast'
+import { VersionPicker, VersionPickButton } from '@/components/version-picker'
 
 /**
  * Страница компонентов: настройки каждого обхода отдельно.
@@ -77,6 +79,8 @@ export function ComponentsPage({
   const [versions, setVersions] = useState<ComponentVersion[]>([])
   /** Окно «Проверить обновления». */
   const [updatesOpen, setUpdatesOpen] = useState(false)
+  // Какой компонент сейчас выбирает версию: окно одно на оба.
+  const [pickerKey, setPickerKey] = useState<ComponentKey | null>(null)
   // свёрнутость панелей запоминается: сменил раздел — вернулся, всё как оставил
   const [openZapret, setOpenZapret] = useRemembered('zapret.panel.zapret', true)
   const [openTgws, setOpenTgws] = useRemembered('zapret.panel.tgws', true)
@@ -162,6 +166,19 @@ export function ComponentsPage({
         t={t}
       />
 
+      <VersionPicker
+        open={pickerKey !== null}
+        onOpenChange={(open) => !open && setPickerKey(null)}
+        componentKey={pickerKey ?? 'zapret'}
+        name={pickerKey === 'tgws' ? 'tg-ws-proxy' : 'zapret-discord-youtube'}
+        current={pickerKey ? (stateOf(pickerKey)?.current ?? '') : ''}
+        lang={config.general.language}
+        onInstalled={() => {
+          onRefresh()
+          void refresh()
+        }}
+      />
+
       <ZapretPanel
         config={config}
         zapret={zapret}
@@ -170,6 +187,7 @@ export function ComponentsPage({
         onToggleOpen={() => setOpenZapret(!openZapret)}
         onRefresh={onRefresh}
         onUpdated={versionsChanged}
+        onPickVersion={() => setPickerKey('zapret')}
         t={t}
       />
 
@@ -180,6 +198,8 @@ export function ComponentsPage({
         onToggleOpen={() => setOpenTgws(!openTgws)}
         onRefresh={onRefresh}
         onUpdated={versionsChanged}
+        onPickVersion={() => setPickerKey('tgws')}
+        lang={config.general.language}
         t={t}
       />
     </div>
@@ -328,6 +348,8 @@ function PanelHeader({
   open,
   onToggle,
   onApply,
+  onPickVersion,
+  lang,
   t
 }: {
   icon: React.ReactNode
@@ -341,6 +363,9 @@ function PanelHeader({
   open: boolean
   onToggle: () => void
   onApply: () => void
+  /** Открыть выбор версии: человек решает сам, какую ставить. */
+  onPickVersion: () => void
+  lang: Lang
   t: (key: string, params?: Record<string, string | number>) => string
 }) {
   /*
@@ -398,6 +423,18 @@ function PanelHeader({
             </Button>
           </span>
         ) : null}
+
+        {/* Выбор версии вручную: откат после плохого релиза или переход
+            раньше, чем его отметили последним. Как и «Установить», кнопка
+            не должна складывать панель — щелчок глушим. */}
+        <span
+          className="shrink-0"
+          onClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => event.stopPropagation()}
+          role="presentation"
+        >
+          <VersionPickButton lang={lang} onClick={onPickVersion} />
+        </span>
 
         {/* Мини-окно версии: что стоит и что вышло. */}
         <span className="flex shrink-0 items-center gap-1.5">
@@ -510,6 +547,7 @@ function ZapretPanel({
   onToggleOpen,
   onRefresh,
   onUpdated,
+  onPickVersion,
   t
 }: {
   config: AppConfig
@@ -520,6 +558,8 @@ function ZapretPanel({
   onRefresh: () => void
   /** Компонент обновился: версии на экране пора переспросить. */
   onUpdated: () => void
+  /** Открыть выбор версии вручную. */
+  onPickVersion: () => void
   t: (key: string, params?: Record<string, string | number>) => string
 }) {
   const action = useAction(t)
@@ -642,6 +682,8 @@ function ZapretPanel({
         open={open}
         onToggle={onToggleOpen}
         onApply={applyUpdate}
+        onPickVersion={onPickVersion}
+        lang={config.general.language}
         t={t}
       />
 
@@ -758,6 +800,33 @@ function ZapretPanel({
             </Select>
           </Section>
 
+          {/* YouTube WS: режим из service.bat пакета 2.0. Отдельный профиль
+              с wssize чинит прогрузку видео на googlevideo ценой скорости;
+              выключать его стоит только если сам профиль мешает. */}
+          <Section icon={SECTION_ICONS.strategy} title={t('zapret.youtube_ws')} hint={t('zapret.youtube_ws_hint')} tone="soft">
+            <Select
+              value={zapret.youtubeWs}
+              onValueChange={(value) => {
+                void applyCommandLine(
+                  () => window.hub.zapret.setYoutubeWs(value),
+                  zapret.status === 'running',
+                  t('zapret.youtube_ws_restarted', { mode: t(`zapret.youtube_ws_${value}`) }),
+                  t('zapret.youtube_ws_applied', { mode: t(`zapret.youtube_ws_${value}`) })
+                )
+              }}
+            >
+              <SelectTrigger id="youtube-ws" aria-label={t('zapret.youtube_ws')}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="ws-disorder">{t('zapret.youtube_ws_ws-disorder')}</SelectItem>
+                <SelectItem value="ws-disorder2">{t('zapret.youtube_ws_ws-disorder2')}</SelectItem>
+                <SelectItem value="ws-fake">{t('zapret.youtube_ws_ws-fake')}</SelectItem>
+                <SelectItem value="disabled">{t('zapret.youtube_ws_disabled')}</SelectItem>
+              </SelectContent>
+            </Select>
+          </Section>
+
           {/*
             Перезапуск обхода — не мгновенный: сначала обход останавливается,
             потом драйвер отдаёт фильтр, и только затем поднимается winws.
@@ -869,6 +938,8 @@ function TgwsPanel({
   onToggleOpen,
   onRefresh,
   onUpdated,
+  onPickVersion,
+  lang,
   t
 }: {
   tgws: TgwsState | null
@@ -878,6 +949,9 @@ function TgwsPanel({
   onRefresh: () => void
   /** Компонент обновился: версии на экране пора переспросить. */
   onUpdated: () => void
+  /** Открыть выбор версии вручную. */
+  onPickVersion: () => void
+  lang: Lang
   t: (key: string, params?: Record<string, string | number>) => string
 }) {
   const action = useAction(t)
@@ -902,6 +976,9 @@ function TgwsPanel({
   }
 
   const link = `https://t.me/proxy?server=${settings.host}&port=${settings.port}&secret=${settings.secret}`
+  // tg:// зовёт сам Telegram или любой его форк — кто на него подписан в
+  // системе: http-ссылка вела бы в браузер, а прокси нужен приложению.
+  const tgLink = `tg://proxy?server=${encodeURIComponent(settings.host)}&port=${settings.port}&secret=${encodeURIComponent(settings.secret)}`
 
   return (
     <Card>
@@ -915,6 +992,8 @@ function TgwsPanel({
         open={open}
         onToggle={onToggleOpen}
         onApply={applyUpdate}
+        onPickVersion={onPickVersion}
+        lang={lang}
         t={t}
       />
 
@@ -1060,7 +1139,16 @@ function TgwsPanel({
           <div className="space-y-2">
             <Label>{t('tgws.link')}</Label>
             <div className="flex gap-2">
-              <Input readOnly value={link} className="font-mono text-xs" />
+              {/* Клик по строке открывает ссылку в Telegram (или его форке):
+                  именно туда она и должна попасть. Кнопка копирования рядом —
+                  на случай, когда приложения на этом компьютере нет вовсе. */}
+              <Input
+                readOnly
+                value={link}
+                className="cursor-pointer font-mono text-xs"
+                title={t('tgws.open_telegram')}
+                onClick={() => void window.hub.shell.openUrl(tgLink)}
+              />
               <Button
                 variant="outline"
                 size="icon"

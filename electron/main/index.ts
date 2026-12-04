@@ -21,6 +21,7 @@ import {
   LOGIN_ARG,
   openWindowToShell,
   relaunchElevated,
+  autostartEnabled,
   setAutostart,
   startedAtLogin,
   warmUpJobHelper
@@ -49,11 +50,9 @@ const devServerUrl = process.env.ELECTRON_RENDERER_URL
  *
  * `showNow` — окно просят показать сразу: так бывает, когда человек щёлкает по
  * иконке в трее, а окна нет (см. showWindow). Обычный запуск решает сам: при
- * «запускать свёрнутым» и при входе в Windows окно не показывается.
+ * входе в Windows окно не показывается.
  */
 function createWindow(showNow = false): void {
-  const config = configStore.get()
-
   /**
    * Размер окна по умолчанию: главная должна помещаться целиком.
    *
@@ -119,10 +118,6 @@ function createWindow(showNow = false): void {
     // Тот же смысл у ключа --tray: его пишет в реестр автозапуск (см.
     // setAutostart), и раньше программа его не замечала — при входе в Windows
     // окно открывалось само, хотя автозапуску велено подняться в трей.
-    if (config.general.startMinimized) {
-      logger.write('[hub] окно не показываем: включено «запускать свёрнутым»')
-      return
-    }
     if (startedAtLogin()) {
       // Сюда попадаем только при входе в Windows: автозапуск поднимает
       // программу в трей, и окно на экране появляться не должно.
@@ -328,14 +323,14 @@ function showWindow(): void {
  * Иконка приложения: рядом с exe, рядом с dev-сборкой, затем внутри asar.
  * Внутренний кандидат идёт до BASE_DIR, потому что рядом с exe в собранном
  * приложении icon.ico нет (electron-builder вживляет её в сам exe), а в asar
- * build/icon.png лежит всегда — она же гарантия непустой иконки в трее.
+ * installer/icon.png лежит всегда — она же гарантия непустой иконки в трее.
  */
 function appIconPath(): string | undefined {
   const candidates = [
-    path.join(__dirname, '../../build/icon.png'),
-    path.join(__dirname, '../../build/icon.ico'),
+    path.join(__dirname, '../../installer/icon.png'),
+    path.join(__dirname, '../../installer/icon.ico'),
     path.join(BASE_DIR, 'assets', 'icon.ico'),
-    path.join(BASE_DIR, 'build', 'icon.ico')
+    path.join(BASE_DIR, 'installer', 'icon.ico')
   ]
   return candidates.find((candidate) => fs.existsSync(candidate))
 }
@@ -346,10 +341,10 @@ function appIconPath(): string | undefined {
  */
 function windowIconPath(): string | undefined {
   const candidates = [
-    path.join(__dirname, '../../build/icon.ico'),
+    path.join(__dirname, '../../installer/icon.ico'),
     path.join(BASE_DIR, 'assets', 'icon.ico'),
-    path.join(BASE_DIR, 'build', 'icon.ico'),
-    path.join(__dirname, '../../build/icon.png')
+    path.join(BASE_DIR, 'installer', 'icon.ico'),
+    path.join(__dirname, '../../installer/icon.png')
   ]
   return candidates.find((candidate) => fs.existsSync(candidate)) ?? appIconPath()
 }
@@ -609,7 +604,7 @@ async function bootstrap(): Promise<void> {
   // Обычно окно создаём, если его должны увидеть: запускаясь в трей, программа
   // не держит в памяти лишний интерфейс — а он появляется по первому щелчку по
   // иконке в трее (showWindow).
-  const shouldShow = !configStore.get().general.startMinimized && !startedAtLogin()
+  const shouldShow = !startedAtLogin()
   // Сначала ключи — их передаёт сторож. Затем метка: установщик тоже умеет
   // поднимать программу сам, и тогда ключей нет, а окно перехода человек всё
   // равно должен увидеть. Метку пишет старая программа перед уходом на
@@ -635,7 +630,16 @@ async function bootstrap(): Promise<void> {
   // Запись автозапуска — не повод задерживать окно. Раньше мы ждали reg.exe
   // до создания окна, и программа думала лишние доли секунды на ровном месте:
   // запись в реестр ничему не мешает, а человеку важно увидеть окно.
-  if (autostart.enabled) void setAutostart(true, process.execPath)
+  // Сверяем запись автозапуска при каждом старте, а не только при включении.
+  // Включено — освежаем (путь к exe меняется при обновлении). Выключено, а
+  // запись есть — убираем: остаток от прежней версии иначе стартует программу
+  // при выключенном тумблере. Ровно это и видел человек: тумблер снят, а
+  // программа при входе появляется.
+  void (async () => {
+    const want = Boolean(autostart.enabled)
+    const have = await autostartEnabled().catch(() => want)
+    if (want || have) await setAutostart(want, process.execPath).catch(() => {})
+  })()
 
   // Обходы поднимаются сами, если включён их автозапуск, — независимо от того,
   // запущена программа вместе с Windows или руками. Раньше эта задержка

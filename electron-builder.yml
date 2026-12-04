@@ -8,7 +8,7 @@ productName: Zapret Hub
 copyright: Zapret Hub
 
 directories:
-  buildResources: build
+  buildResources: installer
   output: release
 
 files:
@@ -17,8 +17,8 @@ files:
   # Иконка рядом с кодом: главный процесс берёт её от __dirname, а не от папки
   # программы — в собранном приложении рядом с exe её нет, а в трее иконка
   # должна быть всегда (см. appIconPath в electron/main/index.ts).
-  - build/icon.png
-  - build/icon.ico
+  - installer/icon.png
+  - installer/icon.ico
   - '!**/*.map'
   # Ничего из node_modules в программу не нужно: интерфейс собран в один
   # бандл, а главный процесс берёт только встроенные модули Node и electron.
@@ -41,7 +41,7 @@ win:
       arch: [x64]
   artifactName: ZapretHub-${version}-Setup.${ext}
   # иконка окна и панели задач
-  icon: build/icon.ico
+  icon: installer/icon.ico
 
 nsis:
   oneClick: false
@@ -51,22 +51,22 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: Zapret Hub
-  installerIcon: build/icon.ico
-  uninstallerIcon: build/icon.ico
+  installerIcon: installer/icon.ico
+  uninstallerIcon: installer/icon.ico
   # имя деинсталлятора то же, что у прежней версии: кнопка «Удалить программу»
   # ищет именно unins000.exe рядом с exe
   uninstallDisplayName: Zapret Hub
   deleteAppDataOnUninstall: false
-  include: build/installer.nsh
+  include: installer/installer.nsh
 
 publish:
   provider: github
   owner: kudasai012
   repo: ZapretHub
 
-# Чистка после сборки: убирает чужие языки Chromium. Сам файл лежит в build/
+# Чистка после сборки: убирает чужие языки Chromium. Сам файл лежит в installer/
 # и должен ехать вместе с icon.ico.
-afterPack: build/after-pack.js
+afterPack: installer/after-pack.js
 
 electronDownload:
   mirror: https://npmmirror.com/mirrors/electron/

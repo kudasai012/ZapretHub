@@ -52,7 +52,7 @@ function channel(name: string) {
 const GROUPS: Record<string, readonly string[]> = {
   config: ['get', 'save'],
   home: ['snapshot'],
-  zapret: ['snapshot', 'setStrategy', 'setGameFilter', 'setIpsetMode', 'lists', 'readList', 'writeList', 'commandLine', 'removeService'],
+  zapret: ['snapshot', 'setStrategy', 'setGameFilter', 'setIpsetMode', 'setYoutubeWs', 'lists', 'readList', 'writeList', 'readCustomBat', 'writeCustomBat', 'commandLine', 'removeService'],
   tgws: ['snapshot', 'saveSettings'],
   process: ['start', 'stop', 'startAll', 'stopAll'],
   diagnostics: [
@@ -68,7 +68,7 @@ const GROUPS: Record<string, readonly string[]> = {
     'stop'
   ],
   sysdiag: ['run', 'fix'],
-  updates: ['check', 'apply'],
+  updates: ['check', 'apply', 'versions', 'findVersion', 'installVersion'],
   // 'apply' здесь обязателен: без него кнопка «Обновить сейчас» в окне релиза
   // зовёт undefined и молча ничего не делает — контракт метод объявляет, а мост
   // его не отдаёт.

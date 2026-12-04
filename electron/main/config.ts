@@ -45,7 +45,6 @@ export function defaultConfig(): AppConfig {
     general: {
       language: 'ru',
       minimizeToTray: true,
-      startMinimized: false,
       sidebarCollapsed: false,
       checkUpdatesOnStart: true,
       // По умолчанию обходы гаснут вместе с программой: «снять задачу» в
@@ -60,8 +59,11 @@ export function defaultConfig(): AppConfig {
       gameTcpRange: '1024-65535',
       gameUdpRange: '1024-65535',
       ipsetMode: 'loaded',
+      // Как service.bat при отсутствии файла настройки: режим включён.
+      youtubeWs: 'ws-disorder',
       diagTargets: [...DEFAULT_DIAG_TARGETS],
-      editTargets: false
+      editTargets: false,
+      customBat: false
     },
     tgws: defaultTgws()
   }
@@ -107,7 +109,6 @@ function sanitizeGeneral(raw: unknown, fallback: GeneralSettings): GeneralSettin
   return {
     language,
     minimizeToTray: bool(r.minimizeToTray, fallback.minimizeToTray),
-    startMinimized: bool(r.startMinimized, fallback.startMinimized),
     sidebarCollapsed: bool(r.sidebarCollapsed, fallback.sidebarCollapsed),
     checkUpdatesOnStart: bool(r.checkUpdatesOnStart, fallback.checkUpdatesOnStart),
     stopComponentsOnQuit: bool(r.stopComponentsOnQuit, fallback.stopComponentsOnQuit)
@@ -148,6 +149,11 @@ function sanitizeZapret(raw: unknown, fallback: ZapretSettings): ZapretSettings 
   const ipsetMode = (['loaded', 'none', 'any'] as const).includes(r.ipsetMode as never)
     ? (r.ipsetMode as ZapretSettings['ipsetMode'])
     : fallback.ipsetMode
+  const youtubeWs = (['disabled', 'ws-fake', 'ws-disorder', 'ws-disorder2'] as const).includes(
+    r.youtubeWs as never
+  )
+    ? (r.youtubeWs as ZapretSettings['youtubeWs'])
+    : fallback.youtubeWs
   const targets = Array.isArray(r.diagTargets)
     ? r.diagTargets.map((item) => String(item).trim()).filter((item) => item.length > 0).slice(0, 48)
     : fallback.diagTargets
@@ -157,9 +163,11 @@ function sanitizeZapret(raw: unknown, fallback: ZapretSettings): ZapretSettings 
     gameTcpRange: str(r.gameTcpRange, fallback.gameTcpRange),
     gameUdpRange: str(r.gameUdpRange, fallback.gameUdpRange),
     ipsetMode,
+    youtubeWs,
     diagTargets: targets.length > 0 ? targets : [...DEFAULT_DIAG_TARGETS],
     // правка целей по умолчанию выключена, даже если в файле её забыли
-    editTargets: bool(r.editTargets, false)
+    editTargets: bool(r.editTargets, false),
+    customBat: bool(r.customBat, false)
   }
 }
 
