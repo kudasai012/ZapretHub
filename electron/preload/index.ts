@@ -17,6 +17,7 @@ const EVENT_CHANNELS = [
   'component:status',
   'component:log',
   'zapret:state',
+  'custom:changed',
   'tgws:state',
   'home:state',
   'strategy:progress',

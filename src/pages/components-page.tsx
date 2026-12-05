@@ -802,7 +802,10 @@ function ZapretPanel({
 
           {/* YouTube WS: режим из service.bat пакета 2.0. Отдельный профиль
               с wssize чинит прогрузку видео на googlevideo ценой скорости;
-              выключать его стоит только если сам профиль мешает. */}
+              выключать его стоит только если сам профиль мешает.
+              Пакет 1.x профиля не понимает (нет lua-скриптов): там блок
+              прячем, чтобы мёртвый переключатель не сбивал с толку. */}
+          {zapret.youtubeWsSupported ? (
           <Section icon={SECTION_ICONS.strategy} title={t('zapret.youtube_ws')} hint={t('zapret.youtube_ws_hint')} tone="soft">
             <Select
               value={zapret.youtubeWs}
@@ -826,6 +829,7 @@ function ZapretPanel({
               </SelectContent>
             </Select>
           </Section>
+          ) : null}
 
           {/*
             Перезапуск обхода — не мгновенный: сначала обход останавливается,

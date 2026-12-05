@@ -109,6 +109,8 @@ export interface ZapretState {
   ipsetMode: ZapretSettings['ipsetMode']
   ipsetState: 'loaded' | 'none' | 'any'
   youtubeWs: ZapretSettings['youtubeWs']
+  /** Пакет понимает профиль YouTube WS (2.0+): иначе настройка прячется. */
+  youtubeWsSupported: boolean
   lists: string[]
   reason: string
   serviceState: string | null
@@ -232,6 +234,8 @@ export interface MainEvents {
   'component:log': { key: ComponentKey; line: string }
   /** Обновилось состояние zapret. */
   'zapret:state': ZapretState
+  /** custom.bat изменили снаружи (блокнот и т.п.) — полный новый текст. */
+  'custom:changed': string
   /** Обновилось состояние TG WS Proxy. */
   'tgws:state': TgwsState
   /** Обновилось состояние главного экрана. */

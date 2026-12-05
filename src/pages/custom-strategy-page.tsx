@@ -36,10 +36,14 @@ export function CustomStrategyPage({
   const [busy, setBusy] = useState(false)
   const [loaded, setLoaded] = useState(false)
   const area = useRef<HTMLTextAreaElement>(null)
+  // «Есть несохранённая правка» нужно и обработчику события — тот живёт
+  // вне рендера и видит только ref.
+  const dirtyRef = useRef(false)
 
   const installed = zapret?.installed ?? false
   const isCurrent = zapret?.strategy === 'custom.bat'
   const dirty = loaded && text !== saved
+  dirtyRef.current = dirty
   const running = zapret?.status === 'running'
 
   useEffect(() => {
@@ -67,6 +71,18 @@ export function CustomStrategyPage({
     // затереть незаконченную правку.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [installed])
+
+  // Файл поменяли снаружи (блокнот и т.п.): главный процесс следит за
+  // custom.bat и присылает новый текст. Показываем его, только если своей
+  // правки нет, — незаконченное затирать нельзя.
+  useEffect(() => {
+    return window.hub.on('custom:changed', (content) => {
+      if (dirtyRef.current) return
+      setText(content)
+      setSaved(content)
+      setLoaded(true)
+    })
+  }, [])
 
   const save = async (): Promise<void> => {
     setBusy(true)

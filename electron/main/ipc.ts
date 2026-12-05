@@ -6,6 +6,8 @@
  * точно так же, как звал бы обычный HTTP-эндпоинт.
  */
 import { spawn } from 'node:child_process'
+import * as fs from 'node:fs'
+import * as path from 'node:path'
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import type {
   AppUpdateInfo,
@@ -19,7 +21,7 @@ import type {
 } from '@shared/contract'
 import { configStore, DEFAULT_DIAG_TARGETS } from './config'
 import { logger } from './logger'
-import { openInFileManager, uninstallerPath } from './paths'
+import { openInFileManager, resolveZapretDir, uninstallerPath } from './paths'
 import { ZapretComponent } from './zapret'
 import { TgWsComponent } from './tgws'
 import { STATUS_STOPPED } from './procman'
@@ -133,7 +135,58 @@ export function broadcastAll(): void {
   emit('tgws:state', services.tgws.snapshot())
 }
 
+// ------------------------------------------------------------ дозорный custom.bat
+
+/**
+ * Следит за custom.bat на диске: человек правит стратегию хоть блокнотом,
+ * и открытая вкладка «Своя стратегия» должна показать свежий текст сама,
+ * без перезахода. Событие несёт полный новый текст — интерфейсу не нужен
+ * второй запрос.
+ */
+let customBatWatcher: fs.FSWatcher | null = null
+let customBatTimer: NodeJS.Timeout | null = null
+
+function ensureCustomBatWatch(): void {
+  if (customBatWatcher) return
+  let dir: string
+  try {
+    dir = resolveZapretDir()
+  } catch {
+    return // компонент не установлен — дозорный встанет при следующем зове
+  }
+  try {
+    // Следим за папкой, а не за файлом: блокноты часто сохраняют через
+    // «удалить и создать заново», и дозорный за файлом умирал бы на первом
+    // же сохранении.
+    customBatWatcher = fs.watch(dir, (_event, name) => {
+      if (name && path.basename(String(name)).toLowerCase() !== 'custom.bat') return
+      // Запись идёт серией событий — ждём, пока блокнот допишет файл.
+      if (customBatTimer) clearTimeout(customBatTimer)
+      customBatTimer = setTimeout(() => {
+        customBatTimer = null
+        try {
+          const file = path.join(dir, 'custom.bat')
+          if (!fs.existsSync(file)) return
+          emit('custom:changed', fs.readFileSync(file, 'utf8'))
+        } catch {
+          /* файл ушёл из-под чтения — следующее событие докинет текст */
+        }
+      }, 300)
+    })
+    customBatWatcher.on('error', () => {
+      customBatWatcher = null // папку удалили — дозорный встанет заново при зове
+    })
+  } catch {
+    customBatWatcher = null
+  }
+}
+
 export function registerIpc(): void {
+  // Фоновое долечивание фильтра и прочие самостоятельные смены состояния:
+  // окна узнают сразу, а не по следующему опросу.
+  services.zapret.onChange = () => broadcastAll()
+  ensureCustomBatWatch()
+
   // ---------------------------------------------------------------- конфиг
   ipcMain.handle('config:get', () => configStore.get())
   ipcMain.handle('config:save', (_event, patch: Record<string, unknown>) => {
@@ -226,7 +279,10 @@ export function registerIpc(): void {
     return services.zapret.listFiles()
   })
   ipcMain.handle('zapret:commandLine', (_event, name?: string) => services.zapret.commandLineDisplay(name))
-  ipcMain.handle('zapret:readCustomBat', () => services.zapret.readCustomBat())
+  ipcMain.handle('zapret:readCustomBat', () => {
+    ensureCustomBatWatch()
+    return services.zapret.readCustomBat()
+  })
   ipcMain.handle('zapret:writeCustomBat', (_event, text: string) => {
     services.zapret.writeCustomBat(text)
     // Список стратегий мог пополниться custom.bat — рассказываем интерфейсу.

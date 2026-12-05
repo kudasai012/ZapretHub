@@ -14,7 +14,7 @@ import type { ProcessStatus, ZapretSettings, ZapretState } from '@shared/contrac
 import { findFileDeep, resolveWinws, resolveZapretBinDir, resolveZapretDir } from './paths'
 import { configStore } from './config'
 import { logger } from './logger'
-import { ManagedProcess, STATUS_STOPPED } from './procman'
+import { ManagedProcess, STATUS_STARTING, STATUS_STOPPED } from './procman'
 import {
   enableTcpTimestamps,
   holdsFilter,
@@ -239,6 +239,30 @@ const FILTER_POLL_MS = 400
 
 /** Сколько ждём, что драйвер отдаст фильтр сам, уже после остановки winws. */
 const FILTER_RELEASE_WAIT_MS = 3000
+
+/**
+ * Пауза между фоновыми попытками запуска, когда фильтр не отдался с ходу.
+ *
+ * Стенд ускоряет её переменной окружения: ждать десять секунд на каждый
+ * повтор в проверке нельзя, а в жизни это комфортный темп.
+ */
+const HEAL_RETRY_MS = Number(process.env.ZAPRET_HUB_HEAL_RETRY_MS) || 10_000
+
+/** Каждая столько-я фоновая попытка идёт с полной починкой службы драйвера. */
+const HEAL_REPAIR_EVERY = 3
+
+/**
+ * Через сколько фоновых попыток один раз мягко сказать про перезагрузку.
+ *
+ * Это не ошибка: попытки продолжаются и после совета — зависшее ядро может
+ * отдать фильтр в любой момент, и обход поднимется сам.
+ */
+const HEAL_NOTICE_MS = Number(process.env.ZAPRET_HUB_HEAL_NOTICE_MS) || 5 * 60 * 1000
+
+/** Мягкий совет при долгом долечивании: подсказка рядом со статусом, не пугалка. */
+const HEAL_HINT =
+  'Windows никак не отдаёт сетевой фильтр (зависла служба драйвера WinDivert). ' +
+  'Zapret Hub продолжает пробовать сам; если ждать некогда — поможет перезагрузка компьютера.'
 
 /** Сколько ждём освобождения фильтра перед повтором (по номеру попытки). */
 const FILTER_RETRY_WAIT_MS = [1500, 3000, 6000]
@@ -634,9 +658,27 @@ export class ZapretComponent {
    * Пути к lua даём абсолютные: service.bat пишет «..\lua\», потому что
    * запускает winws2 из папки bin, а мы запускаем из папки пакета.
    */
+  /**
+   * Понимает ли установленный пакет профиль YouTube WS.
+   *
+   * Маркер — lua/wssize-compensate.lua: без него профиль запустить нечем,
+   * а в пакетах 1.x такой папки нет вовсе. По этому признаку интерфейс
+   * прячет настройку: иначе на старом пакете она висела бы мёртвым
+   * переключателем.
+   */
+  youtubeWsSupported(): boolean {
+    return fs.existsSync(path.join(this.luaDir, 'wssize-compensate.lua'))
+  }
+
   private youtubeWsValues(): Record<string, string> {
     const mode = this.youtubeWsMode()
-    if (mode === 'disabled') return { YOUTUBEWSOPTIONS: '', YOUTUBEWSPROFILE: '' }
+    // Пакет без lua-скриптов (1.x) профиль не исполнит: подстановка пустая,
+    // как при выключенном режиме, — старые батники и не просят этих
+    // переменных, а custom.bat, скопированный из пакета 2.0, не должен
+    // ронять запуск после отката компонента.
+    if (mode === 'disabled' || !this.youtubeWsSupported()) {
+      return { YOUTUBEWSOPTIONS: '', YOUTUBEWSPROFILE: '' }
+    }
     const actions: Record<string, string> = {
       'ws-fake':
         '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5' +
@@ -936,7 +978,47 @@ export class ZapretComponent {
   }
 
   get status(): ProcessStatus {
+    // Внутри цикла запуска промежуточное падение попытки — не состояние
+    // «упал»: ядро ещё не отдало фильтр прежней копии, и следующая попытка
+    // обычно запускается. Показывать в этот миг красное «фильтр занят» —
+    // значит пугать человека тем, что через секунду само заработает.
+    if (this.starting) return STATUS_STARTING
     return this.proc ? this.proc.currentStatus : STATUS_STOPPED
+  }
+
+  /** Идёт цикл запуска с повторами (start) или фоновое долечивание. */
+  private starting = false
+
+  /**
+   * Фоновое долечивание фильтра: таймер, поколение (остановка и новый запуск
+   * гасят прежний цикл) и флаг «мягкий совет уже показан».
+   */
+  private healTimer: NodeJS.Timeout | null = null
+  private healGeneration = 0
+  private healNoticed = false
+
+  /**
+   * Оповещение наружу о самостоятельной смене состояния (фоновое долечивание
+   * запустило обход): ipc подписывается и рассылает свежий снимок в окна.
+   */
+  onChange?: () => void
+
+  /**
+   * Очередь на остановку/запуск: операции сериализуются.
+   *
+   * Сценарий из жизни: человек остановил обход на Главной и тут же поменял
+   * ipset в Компонентах — страница ещё держит снимок «работает» и шлёт
+   * перезапуск. Без очереди start уходил вперёд ещё выполняющегося stop:
+   * winws стартовал, пока ядро не отдало фильтр прежней копии, падал с
+   * кодом 10, и человек видел «фильтр WinDivert занят» на чистой машине.
+   * Теперь start ждёт конца stop — включая ожидание освобождения фильтра.
+   */
+  private op: Promise<unknown> = Promise.resolve()
+
+  private serialize<T>(job: () => Promise<T>): Promise<T> {
+    const next = this.op.then(job, job)
+    this.op = next.catch(() => {})
+    return next
   }
 
   get statusReason(): string {
@@ -1089,7 +1171,13 @@ export class ZapretComponent {
       },
       onStatus: (status) => {
         if (status === 'crashed') {
-          this.reason = this.proc?.currentReason || winwsFailureReason(output) || 'процесс завершился'
+          // Падение попытки внутри цикла запуска — не повод красить статус:
+          // причина вернётся из попытки и либо уйдёт на повтор, либо станет
+          // финальным ответом. А вот падение уже работающего обхода показать
+          // надо — оно настоящее.
+          if (!this.starting) {
+            this.reason = this.proc?.currentReason || winwsFailureReason(output) || 'процесс завершился'
+          }
         } else if (status === 'running') {
           this.reason = ''
         }
@@ -1162,6 +1250,23 @@ export class ZapretComponent {
   }
 
   async start(): Promise<{ ok: boolean; reason: string }> {
+    return this.serialize(() => this.startInner())
+  }
+
+  private async startInner(): Promise<{ ok: boolean; reason: string }> {
+    // Новый запуск гасит прежнее фоновое долечивание: теперь командует оно.
+    this.healStop()
+    this.starting = true
+    try {
+      return await this.startWithRepairs()
+    } finally {
+      // Если запуск ушёл в фоновое долечивание, «запускается» держит оно само
+      // — до успеха или пока человек не остановит.
+      if (!this.healTimer) this.starting = false
+    }
+  }
+
+  private async startWithRepairs(): Promise<{ ok: boolean; reason: string }> {
     if (this.isRunning()) return { ok: true, reason: '' }
     const startedAt = Date.now()
     this.reason = ''
@@ -1295,15 +1400,19 @@ export class ZapretComponent {
       const waited = await this.waitForFilterFree(filterRetryWait(attempt))
       this.log(`после снятия службы драйвера ждал ${waited.waited} мс`)
     }
-    this.log(`запуск не удался за ${Date.now() - startedAt} мс: ${this.reason}`)
-    /**
-     * Что говорить, зависит от того, кто держит фильтр.
-     *
-     * Служба, застрявшая посреди остановки, — это не чужой обход: драйвер не
-     * отдаёт свои объекты, и ждать бесполезно. Раньше на оба случая говорили
-     * одно и то же («снимите чужой обход»), и человек искал GoodbyeDPI там,
-     * где проблема была в собственном драйвере.
-     */
+    this.log(`запуск с ходу не удался за ${Date.now() - startedAt} мс: ${this.reason}`)
+
+    // Занятый фильтр — не поломка, а зависшее ядро. Служба WinDivert может
+    // вечно висеть в STOP_PENDING, и sc при этом честно «пишет, что она
+    // есть», хотя фильтр уже ничем не занят, — или наоборот, держит фильтр
+    // ещё немного. Ошибку человеку не показываем никогда: уходим в фон и
+    // пробуем дальше. Проверяем не опросом службы (она врёт), а настоящим
+    // запуском winws: как только драйвер свободен — обход поднимается сам.
+    if (BUSY_FILTER.test(this.reason)) {
+      this.healBegin(parsed)
+      return { ok: true, reason: '' }
+    }
+
     const last = await this.filterState()
     const hint =
       last.state === 'STOP_PENDING'
@@ -1312,7 +1421,93 @@ export class ZapretComponent {
     return { ok: false, reason: `${this.reason}. ${hint}` }
   }
 
+  /**
+   * Фоновое долечивание фильтра: пробуем запустить winws снова и снова, пока
+   * ядро не отдаст фильтр. Без ошибки на экране — человек видит честное
+   * «запускается», а не красную пугалку; остановка гасит цикл.
+   */
+  private healBegin(parsed: { exe: string; args: string[] }): void {
+    this.healStop()
+    const generation = this.healGeneration
+    const beganAt = Date.now()
+    let cycle = 0
+    this.starting = true
+    this.healNoticed = false
+    // Страшную причину («фильтр занят прежней копией») прячем из снимка:
+    // для человека это не поломка, а пауза перед запуском. Подробности —
+    // в журнале.
+    this.reason = ''
+    this.log('фильтр не отдался с ходу — продолжаю в фоне, без ошибки на экране')
+    const tick = (): void => {
+      this.healTimer = null
+      // Тик идёт через ту же очередь, что stop/start: гонки «остановили
+      // посреди фонового запуска» не бывает, а поколение отсекает тики,
+      // которые опоздали за новым start/stop.
+      void this.serialize(async () => {
+        if (generation !== this.healGeneration) return
+        cycle += 1
+        try {
+          // Каждая третья попытка — с полной починкой: снять зависшую службу
+          // драйвера. Остальные дешёвые: добить чужие копии и пробовать.
+          if (cycle % HEAL_REPAIR_EVERY === 0) {
+            await this.repairFilter(`фоновая попытка ${cycle}`)
+          } else {
+            await this.killForeign()
+          }
+          const started = await this.spawnWinws(parsed)
+          if (generation !== this.healGeneration) return
+          if (started.ok) {
+            this.starting = false
+            this.reason = started.reason
+            this.log(`запустился в фоне с попытки ${cycle} — ядро отдало фильтр`)
+            this.onChange?.()
+            return
+          }
+          this.log(`фоновая попытка ${cycle}: ${started.reason}`)
+          if (!BUSY_FILTER.test(started.reason)) {
+            // Причина сменилась — это уже не фильтр, а настоящая поломка,
+            // про неё честно говорим.
+            this.starting = false
+            this.reason = started.reason
+            this.onChange?.()
+            return
+          }
+        } catch (error) {
+          this.log(`фоновая попытка ${cycle} упала сама: ${String(error)}`)
+        }
+        // Долго не отдают — один раз мягко говорим, что поможет перезагрузка.
+        // Не ошибка: попытки продолжаются, фильтр может освободиться в любой
+        // момент, и обход запустится сам.
+        if (!this.healNoticed && Date.now() - beganAt >= HEAL_NOTICE_MS) {
+          this.healNoticed = true
+          this.reason = HEAL_HINT
+          this.onChange?.()
+        }
+        this.healTimer = setTimeout(tick, HEAL_RETRY_MS)
+        this.healTimer.unref()
+      }).catch(() => {})
+    }
+    this.healTimer = setTimeout(tick, HEAL_RETRY_MS)
+    this.healTimer.unref()
+  }
+
+  /** Гасит фоновое долечивание: взводит поколение и снимает таймер. */
+  private healStop(): void {
+    this.healGeneration += 1
+    if (this.healTimer) {
+      clearTimeout(this.healTimer)
+      this.healTimer = null
+    }
+  }
+
   async stop(): Promise<{ ok: boolean; reason: string }> {
+    return this.serialize(() => this.stopInner())
+  }
+
+  private async stopInner(): Promise<{ ok: boolean; reason: string }> {
+    // Остановка гасит и фоновое долечивание: человек сказал «стоп».
+    this.healStop()
+    this.starting = false
     const wasRunning = this.proc !== null
     await this.proc?.stop()
     this.proc = null
@@ -1347,6 +1542,7 @@ export class ZapretComponent {
       ipsetMode: z.ipsetMode,
       ipsetState: this.ipsetState(),
       youtubeWs: z.youtubeWs,
+      youtubeWsSupported: this.youtubeWsSupported(),
       lists: this.listFiles(),
       reason: this.reason,
       serviceState: null,

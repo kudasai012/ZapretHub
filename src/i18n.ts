@@ -289,7 +289,7 @@ const RU = {
   'nav.zapret': "Zapret",
   'custom.title': "Своя стратегия (custom.bat)",
   'custom.desc':
-    "Весь файл целиком: команда запуска winws как есть. Переменные %BIN%, %LISTS%, %LUA%, %GameFilterTCP%, %GameFilterUDP%, %YoutubeWSOptions%, %YoutubeWSProfile% подставляются так же, как в пресетах пакета; ^ в конце строки склеивает строки.",
+    "Здесь лежит вся стратегия целиком — команда, которая запускает обход. Можно править как в блокноте. Слова с процентами (%BIN%, %LISTS%, %LUA%, %GameFilterTCP%, %GameFilterUDP%, %YoutubeWSOptions%, %YoutubeWSProfile%) — не текст, а метки: программа сама подставит туда нужные папки и настройки, как в готовых стратегиях. Длинную команду можно переносить на новую строку значком ^.",
   'custom.warn':
     "Стратегия исполняется ровно как написана: ошибка в файле — и обход не поднимется. Тогда смотрите журнал обхода и проверяйте команду.",
   'custom.save': "Сохранить",
@@ -787,7 +787,7 @@ const EN = {
   'nav.zapret': "Zapret",
   'custom.title': "Custom strategy (custom.bat)",
   'custom.desc':
-    "The whole file at once: the winws launch command as is. %BIN%, %LISTS%, %LUA%, %GameFilterTCP%, %GameFilterUDP%, %YoutubeWSOptions% and %YoutubeWSProfile% are substituted like in the package presets; ^ at end of line joins lines.",
+    "The whole strategy lives here as one plain command that launches the bypass. Words with percent signs (%BIN%, %LISTS%, %LUA%, %GameFilterTCP%, %GameFilterUDP%, %YoutubeWSOptions%, %YoutubeWSProfile%) are placeholders: the app fills them with real folders and settings, just like in the ready-made strategies. A ^ at the end of a line lets a long command continue on the next line.",
   'custom.warn':
     "The strategy runs exactly as written: a mistake in the file and the bypass will not start. Check the bypass log and the command then.",
   'custom.save': "Save",

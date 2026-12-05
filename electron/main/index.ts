@@ -21,6 +21,7 @@ import {
   LOGIN_ARG,
   openWindowToShell,
   relaunchElevated,
+  relaunchViaTask,
   autostartEnabled,
   setAutostart,
   startedAtLogin,
@@ -590,8 +591,16 @@ async function bootstrap(): Promise<void> {
     logger.write(`[hub] не удалось описать компоненты для журнала: ${String(error)}`)
   }
   if (process.platform === 'win32' && !isAdmin()) {
-    logger.write('[hub] нет прав администратора — перезапуск с повышением')
-    relaunchElevated(process.execPath, process.argv.slice(1))
+    // Поднял автозапуск (ключ --tray), а прав нет: запись в Run ведёт прямо
+    // на программу — так её видно в диспетчере задач — и права добираем
+    // молча, задачей планировщика. Задачи нет (не создалась, стёрли) —
+    // старый путь: перезапуск с запросом UAC.
+    if (startedAtLogin() && relaunchViaTask()) {
+      logger.write('[hub] нет прав — подъём задачей планировщика (автозапуск)')
+    } else {
+      logger.write('[hub] нет прав администратора — перезапуск с повышением')
+      relaunchElevated(process.execPath, process.argv.slice(1))
+    }
     app.quit()
     return
   }

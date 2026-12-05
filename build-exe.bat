@@ -84,6 +84,8 @@ if errorlevel 1 (
 
 echo.
 echo Done. The installer is in the release\ folder:
-echo     ZapretHub-1.0.4-Setup.exe
+REM  The version is not written here on purpose: we show the real file,
+REM  so the name is always right no matter what version package.json says.
+for %%f in ("release\ZapretHub-*-Setup.exe") do echo     %%~nxf
 echo.
 pause
