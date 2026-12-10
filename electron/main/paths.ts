@@ -441,9 +441,16 @@ function uninstallerFromRegistry(): string | null {
  * человек жал кнопку, ничего не происходило, и разбираться было негде.
  */
 export async function openInFileManager(
-  target: 'components' | 'logs' | 'zapret'
+  target: 'components' | 'logs' | 'zapret' | 'tgws'
 ): Promise<{ ok: boolean; path: string; reason: string }> {
-  const dir = target === 'components' ? COMPONENTS_DIR : target === 'zapret' ? ZAPRET_DIR : LOGS_DIR
+  const dir =
+    target === 'components'
+      ? COMPONENTS_DIR
+      : target === 'zapret'
+        ? ZAPRET_DIR
+        : target === 'tgws'
+          ? TGWS_DIR
+          : LOGS_DIR
   try {
     fs.mkdirSync(dir, { recursive: true })
   } catch (error) {

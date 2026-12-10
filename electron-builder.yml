@@ -53,6 +53,10 @@ nsis:
   shortcutName: Zapret Hub
   installerIcon: installer/icon.ico
   uninstallerIcon: installer/icon.ico
+  # Левая панель мастера установки: вместо синей стандартной картинки NSIS —
+  # фирменная тёмная с нашей иконкой. Формат жёсткий: BMP 164x314, иначе
+  # NSIS растянет или обрежет картинку.
+  installerSidebar: installer/installerSidebar.bmp
   # имя деинсталлятора то же, что у прежней версии: кнопка «Удалить программу»
   # ищет именно unins000.exe рядом с exe
   uninstallDisplayName: Zapret Hub

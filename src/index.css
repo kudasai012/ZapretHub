@@ -99,6 +99,21 @@
     background: hsl(240 3.7% 25%);
   }
 
+  /* Метки накладки поиска (Ctrl+F): буквы прозрачные (просвечивает настоящий
+     текст поля под накладкой), виден только янтарный фон. Текущее совпадение
+     ярче и с рамкой — его не спутаешь с соседями. Янтарь живёт только в
+     метках: ручное выделение мышью остаётся обычным системным, а ::selection
+     внутри .find-scope нарочно не переопределяется. */
+  .find-scope .find-mark {
+    background: hsl(var(--warning) / 0.35);
+    color: transparent;
+    border-radius: 2px;
+  }
+  .find-scope .find-mark-current {
+    background: hsl(var(--warning) / 0.65);
+    outline: 1px solid hsl(var(--warning));
+  }
+
   /* Фокус виден всегда, но только у того, кто управляется с клавиатуры. */
   :focus-visible {
     @apply outline-none ring-2 ring-ring ring-offset-2 ring-offset-background;

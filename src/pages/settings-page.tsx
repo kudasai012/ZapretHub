@@ -4,9 +4,11 @@ import {
   Download,
   ExternalLink,
   FolderOpen,
+  Loader2,
   RefreshCw,
   RotateCcw,
-  Trash2
+  Trash2,
+  X
 } from 'lucide-react'
 import type {
   AppConfig,
@@ -17,6 +19,7 @@ import type {
   UpdateInfo
 } from '@shared/contract'
 import { Button } from '@/components/ui/button'
+import { cn, useLastShown } from '@/lib/utils'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -223,13 +226,50 @@ export function SettingsPage({
               checked={config.general.checkUpdatesOnStart}
               onChange={(value) => save({ general: { checkUpdatesOnStart: value } })}
             />
-            <ToggleRow
-              label={t('settings.stop_on_quit')}
-              checked={config.general.stopComponentsOnQuit}
-              onChange={(value) => save({ general: { stopComponentsOnQuit: value } })}
-            />
           </div>
-          <p className="text-xs text-muted-foreground">{t('settings.stop_on_quit_hint')}</p>
+
+          <Separator />
+
+          {/* Что видно на главной и в шапке: кнопки с миниатюрой элемента.
+              Горящая кнопка — показан, погашенная — спрятан. Компонента нет
+              на диске — его кнопка серая с крестом и не нажимается: включать
+              показ пустого места бессмысленно. На мастер-кнопку «Обход»
+              настройка не влияет: она всегда запускает оба. */}
+          <div className="space-y-2">
+            <p className="text-sm">{t('set.home_show')}</p>
+            <div className="flex flex-wrap items-start gap-3">
+              <PanelPreviewButton
+                label={t('set.home_show_zapret')}
+                on={config.general.homeShow.zapret}
+                installed={home ? home.zapret.installed : true}
+                notInstalledHint={t('common.not_installed')}
+                onClick={() => save({ general: { homeShow: { zapret: !config.general.homeShow.zapret } } })}
+              />
+              <PanelPreviewButton
+                label={t('set.home_show_tgws')}
+                on={config.general.homeShow.tgws}
+                installed={home ? home.tgws.installed : true}
+                notInstalledHint={t('common.not_installed')}
+                onClick={() => save({ general: { homeShow: { tgws: !config.general.homeShow.tgws } } })}
+              />
+              {/* Статус компонентов в шапке: карточка ровно в высоту кнопок-
+                  превью (72px), с миниатюрой шапки слева и тумблером справа —
+                  ряд читается как одна полоса, и пустое место работает. */}
+              <div className="flex h-[72px] min-w-[280px] flex-1 items-center gap-3 rounded-lg border border-border bg-muted/20 px-3.5">
+                <HeaderGlyph on={config.general.headerComponents} />
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <p className="text-sm leading-tight">{t('set.header_components')}</p>
+                  <p className="text-xs leading-snug text-muted-foreground">{t('set.header_components_hint')}</p>
+                </div>
+                <Switch
+                  checked={config.general.headerComponents}
+                  onCheckedChange={(value) => save({ general: { headerComponents: value } })}
+                  aria-label={t('set.header_components')}
+                />
+              </div>
+            </div>
+          </div>
+          <p className="text-xs text-muted-foreground">{t('set.home_show_hint')}</p>
         </CardContent>
       </Card>
 
@@ -278,7 +318,7 @@ export function SettingsPage({
         config={config}
         t={t}
         save={save}
-        zapretRunning={home?.zapretState?.status === 'running'}
+        zapretRunning={!!home?.zapretState && home.zapretState.status !== 'stopped'}
       />
 
       {/* Обновления */}
@@ -409,6 +449,105 @@ export function SettingsPage({
 }
 
 /** Строка «подпись — тумблер». */
+/**
+ * Кнопка-переключатель с миниатюрой элемента интерфейса внутри.
+ *
+ * Рисунок показывает, ЧТО появится: панель компонента на главной или полосу
+ * стратегий в шапке. Включено — кнопка горит рамкой и подсветкой, выключено —
+ * погашена. Название — под кнопкой.
+ *
+ * Компонент не установлен — кнопка не работает вовсе: серая, с полупрозрачным
+ * крестом поверх миниатюры и без реакции на щелчок. Включать показ панели
+ * того, чего нет на диске, бессмысленно — на главной всё равно пусто.
+ */
+function PanelPreviewButton({
+  label,
+  on,
+  installed = true,
+  onClick,
+  notInstalledHint
+}: {
+  label: string
+  on: boolean
+  /** Компонент скачан и на диске. Нет — кнопка гаснет и не нажимается. */
+  installed?: boolean
+  onClick: () => void
+  /** Подсказка на погашенной кнопке: почему она не нажимается. */
+  notInstalledHint?: string
+}) {
+  return (
+    <div className="flex w-[128px] flex-col items-center gap-1.5">
+      <button
+        type="button"
+        role="switch"
+        aria-checked={installed && on}
+        aria-label={label}
+        // Не disabled, а aria-disabled + холостой onClick: у disabled-кнопки
+        // браузер не показывает подсказку, а серая кнопка обязана объяснять,
+        // почему она не нажимается.
+        aria-disabled={!installed || undefined}
+        onClick={installed ? onClick : undefined}
+        title={installed ? undefined : notInstalledHint}
+        className={cn(
+          'relative h-[72px] w-full rounded-lg border p-1.5 transition-all',
+          'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+          !installed
+            ? 'cursor-not-allowed border-border bg-muted/30 opacity-40'
+            : on
+              ? 'border-primary bg-primary/10 shadow-[0_0_0_1px_hsl(var(--primary))]'
+              : 'border-border bg-muted/30 opacity-55 hover:opacity-80'
+        )}
+      >
+        <PanelSketch />
+        {/* Полупрозрачный крест поверх миниатюры: «этого компонента нет». */}
+        {!installed ? (
+          <span className="pointer-events-none absolute inset-0 flex items-center justify-center">
+            <X className="h-7 w-7 text-muted-foreground/50" strokeWidth={2.5} />
+          </span>
+        ) : null}
+      </button>
+      <span className="text-center text-[11px] leading-tight text-muted-foreground">{label}</span>
+    </div>
+  )
+}
+
+/**
+ * Миниатюра шапки окна: полоса с парой кнопок компонентов. На выключенном
+ * тумблере кнопки в ней гаснут — карточка показывает, что именно пропадёт.
+ */
+function HeaderGlyph({ on }: { on: boolean }) {
+  return (
+    <div
+      aria-hidden
+      className="flex h-8 w-[52px] shrink-0 items-center gap-1 rounded-md border border-border/60 bg-background px-1.5"
+    >
+      <span className={cn('h-1.5 w-1.5 shrink-0 rounded-full', on ? 'bg-success' : 'bg-muted-foreground/25')} />
+      <span className={cn('h-2 w-4 shrink-0 rounded-sm transition-colors', on ? 'bg-primary/50' : 'bg-muted-foreground/15')} />
+      <span className={cn('h-2 w-4 shrink-0 rounded-sm transition-colors', on ? 'bg-primary/50' : 'bg-muted-foreground/15')} />
+    </div>
+  )
+}
+
+/** Миниатюра панели компонента: шапка со статусом, пара строк, кнопки. */
+function PanelSketch() {
+  return (
+    <div className="flex h-full w-full flex-col gap-1 rounded-sm border border-border/60 bg-background p-1.5">
+      <div className="flex items-center gap-1">
+        <span className="h-1.5 w-1.5 rounded-full bg-success" />
+        <span className="h-1 w-10 rounded-full bg-muted-foreground/40" />
+        <span className="ml-auto h-1.5 w-3 rounded-full bg-muted-foreground/25" />
+      </div>
+      <div className="h-1 w-3/4 rounded-full bg-muted-foreground/20" />
+      <div className="h-1 w-1/2 rounded-full bg-muted-foreground/20" />
+      <div className="mt-auto flex gap-1">
+        <span className="h-2 w-7 rounded-sm bg-primary/50" />
+        <span className="h-2 w-5 rounded-sm bg-muted-foreground/25" />
+      </div>
+    </div>
+  )
+}
+
+
 function ToggleRow({
   label,
   checked,
@@ -632,8 +771,9 @@ function AdvancedCard({
                   await save({ zapret: { customBat: false, strategy: 'general.bat' } })
                   setAskCustomOff(false)
                   if (zapretRunning) {
-                    const stopped = await window.hub.process.stop('zapret')
-                    if (stopped.ok) await window.hub.process.start('zapret')
+                    // Одна команда вместо stop+start: остановка дождётся
+                    // свободного фильтра, и запуск не упрётся в прежнюю копию.
+                    await window.hub.process.restart('zapret')
                   }
                 })()
               }}
@@ -672,6 +812,30 @@ function UpdatesCard({
   const [offer, setOffer] = useState<{ key: ComponentKey; info: UpdateInfo } | null>(null)
   // Какой компонент сейчас выбирает версию: окно одно на оба.
   const [pickerKey, setPickerKey] = useState<ComponentKey | null>(null)
+  // Какой компонент спрашивает «удалить или переустановить»: окно одно.
+  const [removeKey, setRemoveKey] = useState<ComponentKey | null>(null)
+  // Оба окна гаснут с анимацией, когда состояние уже null: содержимое
+  // рисуем по последнему показанному, иначе заголовок исчезал первым.
+  const shownOffer = useLastShown(offer)
+  const shownRemove = useLastShown(removeKey)
+  const [removeBusy, setRemoveBusy] = useState(false)
+
+  /** Удалить компонент с диска: папка стирается, обход гаснет, панель прячется. */
+  const removeComponentNow = async () => {
+    if (!removeKey) return
+    setRemoveBusy(true)
+    try {
+      const result = await window.hub.updates.remove(removeKey)
+      toast({
+        title: result.ok ? t('upd.remove_done') : t('upd.remove_failed'),
+        description: result.message,
+        variant: result.ok ? 'success' : 'destructive'
+      })
+      if (result.ok) setRemoveKey(null)
+    } finally {
+      setRemoveBusy(false)
+    }
+  }
 
   const checkComponent = async (key: ComponentKey) => {
     const value = await action(window.hub.updates.check(true), {})
@@ -697,9 +861,9 @@ function UpdatesCard({
     setOffer(null)
   }
 
-  const versions: { key: ComponentKey; name: string; version: string }[] = [
-    { key: 'zapret', name: 'zapret-discord-youtube', version: home?.zapret.version ?? '—' },
-    { key: 'tgws', name: 'tg-ws-proxy', version: home?.tgws.version ?? '—' }
+  const versions: { key: ComponentKey; name: string; version: string; installed: boolean }[] = [
+    { key: 'zapret', name: 'zapret-discord-youtube', version: home?.zapret.version ?? '—', installed: home?.zapretState.installed ?? false },
+    { key: 'tgws', name: 'tg-ws-proxy', version: home?.tgws.version ?? '—', installed: home?.tgwsState.installed ?? false }
   ]
 
   return (
@@ -729,6 +893,22 @@ function UpdatesCard({
                   <RefreshCw className="h-3.5 w-3.5" />
                   {t('upd.check_one')}
                 </Button>
+                {/* Удаление/переустановка компонента: вопрос с выбором,
+                    переустановка уходит в выбор версии. Кнопка есть только у
+                    скачанного: «удалить то, чего нет» — не команда, а ложь,
+                    и окно с угрозой «папка будет стёрта» пугало бы зря. */}
+                {item.installed ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    title={t('upd.remove_hint')}
+                    onClick={() => setRemoveKey(item.key)}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {t('upd.remove')}
+                  </Button>
+                ) : null}
               </div>
             ))}
           </div>
@@ -752,12 +932,12 @@ function UpdatesCard({
         <DialogContent>
           <DialogHeader>
             <DialogTitle>
-              {offer ? t('upd.new_version_title', { version: offer.info.latest }) : ''}
+              {shownOffer ? t('upd.new_version_title', { version: shownOffer.info.latest }) : ''}
             </DialogTitle>
             <DialogDescription>
-              {offer
+              {shownOffer
                 ? t('upd.new_version_body', {
-                    current: versions.find((item) => item.key === offer.key)?.version ?? ''
+                    current: versions.find((item) => item.key === shownOffer.key)?.version ?? ''
                   })
                 : ''}
             </DialogDescription>
@@ -783,6 +963,50 @@ function UpdatesCard({
         lang={lang}
         onInstalled={() => undefined}
       />
+
+      {/* «Удалить или переустановить?»: удаление стирает компонент с диска,
+          переустановка открывает выбор версии — какая именно нужна, решает
+          человек, а не программа. */}
+      <Dialog open={removeKey !== null} onOpenChange={(open) => !open && setRemoveKey(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {shownRemove
+                ? t('upd.remove_title', { name: shownRemove === 'tgws' ? 'tg-ws-proxy' : 'zapret-discord-youtube' })
+                : ''}
+            </DialogTitle>
+            <DialogDescription className="text-xs">{t('upd.remove_body')}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRemoveKey(null)}>
+              {t('common.cancel')}
+            </Button>
+            {/* Переустановка — это выбор версии: вопрос закрываем, а окно
+                версий открываем следующим кадром. Пока оно не встало, держим
+                этот вопрос на экране (removeKey живёт до тех пор) — иначе в
+                jsdom первое окно исчезало, а второе не появлялось. */}
+            <Button
+              variant="outline"
+              onClick={() => {
+                const key = removeKey
+                setPickerKey(key)
+                setTimeout(() => setRemoveKey(null), 0)
+              }}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              {t('upd.reinstall_pick')}
+            </Button>
+            <Button variant="destructive" disabled={removeBusy} onClick={() => void removeComponentNow()}>
+              {removeBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="h-3.5 w-3.5" />
+              )}
+              {t('upd.remove_confirm')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   )
 }

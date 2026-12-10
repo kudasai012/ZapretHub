@@ -1,7 +1,7 @@
 {
   "name": "zapret-hub",
-  "version": "1.1.1",
-  "description": "Zapret Hub — единая точка управления zapret-discord-youtube и TG WS Proxy",
+  "version": "1.1.2",
+  "description": "ZapretHub",
   "main": "./out/main/index.js",
   "author": "Zapret Hub",
   "license": "MIT",

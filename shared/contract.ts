@@ -23,7 +23,18 @@ export interface GeneralSettings {
   minimizeToTray: boolean
   sidebarCollapsed: boolean
   checkUpdatesOnStart: boolean
-  stopComponentsOnQuit: boolean
+  /**
+   * Какие установленные компоненты показывать панелями на главной. На запуск
+   * мастер-кнопкой это не влияет: она всегда поднимает оба — настройка лишь
+   * про видимость панелей.
+   */
+  homeShow: { zapret: boolean; tgws: boolean }
+  /**
+   * Кнопки компонентов (zapret, TG WS) с точкой статуса прямо в верхней
+   * полосе окна: оттуда компонент можно пустить или остановить с любой
+   * страницы. Выключено — в шапке только проверка обновлений и мастер-кнопка.
+   */
+  headerComponents: boolean
 }
 
 export interface AutostartSettings {
@@ -191,6 +202,12 @@ export interface ComponentVersion {
   latest: string
   /** Удалось ли спросить GitHub. */
   known: boolean
+  /**
+   * Почему не узнали свежую версию: до GitHub не достучались (сеть молчит)
+   * или ответили, но релиза с файлами там нет. Пусто, когда всё узнали.
+   * Без этого «интернет лежит» и «в репозитории пусто» выглядели одинаково.
+   */
+  unknownReason?: 'network' | 'empty' | 'none' | null
   /** Есть ли что обновлять. */
   hasUpdate: boolean
 }
@@ -327,13 +344,23 @@ export interface HubApi {
   process: {
     start(key: ComponentKey): Promise<{ ok: boolean; reason: string }>
     stop(key: ComponentKey): Promise<{ ok: boolean; reason: string }>
+    /**
+     * Атомарный перезапуск: остановка (с ожиданием свободного фильтра) и
+     * запуск — одно задание в очереди компонента. Смену настроек обхода
+     * применять только так, а не парой stop+start.
+     */
+    restart(key: ComponentKey): Promise<{ ok: boolean; reason: string }>
     startAll(): Promise<{ ok: boolean; reason: string }>
     stopAll(): Promise<{ ok: boolean; reason: string }>
   }
 
   diagnostics: {
     targets(): Promise<string[]>
-    saveTargets(lines: string[]): Promise<string[]>
+    /**
+     * Сохранить цели проверки. Плохие строки и повторные названия не пишутся:
+     * ok=false и причина, конфиг остаётся прежним.
+     */
+    saveTargets(lines: string[]): Promise<{ ok: boolean; reason: string; targets: string[] }>
     checkOne(target: string): Promise<DiagnosticsTargetResult>
     testStrategy(strategy: string): Promise<{ strategy: string; results: DiagnosticsTargetResult[] }>
     checkAll(): Promise<DiagnosticsTargetResult[]>
@@ -345,9 +372,15 @@ export interface HubApi {
      * бы обход ради проверки и человек оставался бы без связи на минуту.
      */
     probeCurrent(): Promise<{ ok: boolean; reason: string; results: DiagnosticsTargetResult[] }>
+    /**
+     * Резко остановить проверку с главной: замеры прерываются, поднятый ради
+     * проверки обход гасится. Свой работающий обход не трогает.
+     */
     probeAll(): Promise<{ anyOk: boolean; results: DiagnosticsTargetResult[] }>
     /** Идёт ли прогон прямо сейчас, и какую стратегию он проверяет. */
     status(): Promise<{ busy: boolean; strategy: string | null; done: number; total: number }>
+    /** Идёт ли проверка стратегии с главной: Диагностика на это время не запускает свою. */
+    probeStatus(): Promise<{ busy: boolean }>
     /**
      * Прогон набора стратегий.
      *
@@ -380,14 +413,26 @@ export interface HubApi {
 
   updates: {
     /** Проверяет обновления. force — проверить, даже если срок не вышел. */
-    check(force: boolean): Promise<{ checked: UpdateInfo[]; versions: ComponentVersion[] }>
+    /**
+     * Проверить обновления компонентов. quiet — фоновая проверка при запуске:
+     * ошибку сети держит при себе, человек её не просил.
+     */
+    check(force: boolean, quiet?: boolean): Promise<{ checked: UpdateInfo[]; versions: ComponentVersion[] }>
     apply(key: ComponentKey): Promise<{ ok: boolean; message: string }>
     /** Список версий компонента на GitHub — для выбора вручную. Страница — 20 штук. */
     versions(key: ComponentKey, page?: number): Promise<ComponentRelease[]>
     /** Точный поиск версии по тегу — когда в списке её ещё не видно. */
     findVersion(key: ComponentKey, tag: string): Promise<ComponentRelease | null>
+    /** Поиск по началу номера: «1.4» → все 1.4.x, что есть на GitHub. */
+    searchVersions(key: ComponentKey, query: string): Promise<ComponentRelease[]>
     /** Ставит выбранную человеком версию (откат или переход). */
     installVersion(key: ComponentKey, tag: string): Promise<{ ok: boolean; message: string }>
+    /**
+     * Удаляет компонент с диска целиком: работающий гасится, папка
+     * стирается. После этого его настройки прячутся, а скачать заново
+     * можно в любой момент.
+     */
+    remove(key: ComponentKey): Promise<{ ok: boolean; message: string }>
   }
 
   appUpdate: {
@@ -403,7 +448,7 @@ export interface HubApi {
      * Вместе с ответом уходит путь: если проводник не открылся, окно ошибки
      * покажет и причину, и ту самую папку, которую искали.
      */
-    openPath(target: 'components' | 'logs' | 'zapret'): Promise<{ ok: boolean; path: string; reason: string }>
+    openPath(target: 'components' | 'logs' | 'zapret' | 'tgws'): Promise<{ ok: boolean; path: string; reason: string }>
     openUrl(url: string): Promise<{ ok: boolean }>
   }
 

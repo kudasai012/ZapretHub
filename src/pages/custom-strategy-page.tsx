@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import { AlertTriangle, FileCode2, FolderOpen, Loader2, Save } from 'lucide-react'
+import { AlertTriangle, FileCode2, FolderOpen, Loader2, Pencil, Save } from 'lucide-react'
 import type { AppConfig, ZapretState } from '@shared/contract'
 import { Button } from '@/components/ui/button'
+import { TextareaWithFind } from '@/components/find-bar'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { useT } from '@/hooks/use-hub'
 import { toast } from '@/hooks/use-toast'
@@ -35,6 +36,10 @@ export function CustomStrategyPage({
   const [saved, setSaved] = useState('')
   const [busy, setBusy] = useState(false)
   const [loaded, setLoaded] = useState(false)
+  // Файл открыт «на чтение», пока человек не нажал «Редактировать»: случайное
+  // нажатие в поле с командным файлом ломает стратегию незаметно — курсор
+  // стоит в тексте, буква стёрлась, и обход при следующем старте не поднялся.
+  const [editing, setEditing] = useState(false)
   const area = useRef<HTMLTextAreaElement>(null)
   // «Есть несохранённая правка» нужно и обработчику события — тот живёт
   // вне рендера и видит только ref.
@@ -44,7 +49,10 @@ export function CustomStrategyPage({
   const isCurrent = zapret?.strategy === 'custom.bat'
   const dirty = loaded && text !== saved
   dirtyRef.current = dirty
-  const running = zapret?.status === 'running'
+  // «Запускается» — тоже живой: без перезапуска поднимающийся winws останется
+  // со старым файлом стратегии. Не живой — только честный «остановлен».
+  const running = !!zapret && zapret.status !== 'stopped'
+
 
   useEffect(() => {
     if (!installed) return
@@ -93,20 +101,16 @@ export function CustomStrategyPage({
       // обязателен, иначе работает старое.
       let restarted = false
       if (isCurrent && running) {
-        const stopped = await window.hub.process.stop('zapret')
-        if (stopped.ok) {
-          const started = await window.hub.process.start('zapret')
-          restarted = started.ok
-          if (!started.ok) {
-            toast({
-              title: t('home.addresses_restart_failed', { error: started.reason }),
-              variant: 'destructive'
-            })
-            return
-          }
-        } else {
+        // Одна команда вместо stop+start: остановка дождётся свободного
+        // фильтра WinDivert, и запуск не упрётся в занятую прежнюю копию.
+        const result = await window.hub.process.restart('zapret')
+        // «запуск остановлен» — чужой «стоп» посреди перезапуска: не сбой, а
+        // намерение человека. Не ошибка, но и не «перезапущен»: обход стоит,
+        // и честная формулировка ниже — просто «сохранён».
+        restarted = result.ok
+        if (!result.ok && !/остановлен/.test(result.reason)) {
           toast({
-            title: t('home.addresses_restart_failed', { error: stopped.reason }),
+            title: t('home.addresses_restart_failed', { error: result.reason }),
             variant: 'destructive'
           })
           return
@@ -116,6 +120,9 @@ export function CustomStrategyPage({
         title: restarted ? t('custom.saved_restarted') : t('custom.saved'),
         variant: 'success'
       })
+      // Записали — и снова «на чтение»: поле не остаётся открытым для
+      // случайных нажатий после того, как правка уже ушла в файл.
+      setEditing(false)
       onRefresh()
     } catch (error) {
       toast({
@@ -144,8 +151,9 @@ export function CustomStrategyPage({
             <p className="text-sm text-muted-foreground">{t('custom.not_installed')}</p>
           ) : (
             <>
-              <textarea
+              <TextareaWithFind
                 ref={area}
+                t={t}
                 value={text}
                 onChange={(event) => setText(event.target.value)}
                 // Выделенные строки браузер позволяет «перетащить» мышью:
@@ -155,20 +163,45 @@ export function CustomStrategyPage({
                 onDragStart={(event) => event.preventDefault()}
                 onDrop={(event) => event.preventDefault()}
                 disabled={!loaded || busy}
+                readOnly={!editing}
                 spellCheck={false}
                 aria-label={t('custom.title')}
                 className="h-[46vh] min-h-56 w-full resize-none rounded-md border bg-background p-3 font-mono text-xs leading-5 outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-60"
               />
               <div className="flex flex-wrap items-center gap-2">
-                <Button size="sm" variant="bright" disabled={busy || !dirty} onClick={() => void save()}>
-                  {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-                  {t('custom.save')}
-                </Button>
+                {!editing ? (
+                  <Button size="sm" variant="bright" disabled={busy || !loaded} onClick={() => setEditing(true)}>
+                    <Pencil className="h-3.5 w-3.5" />
+                    {t('custom.edit')}
+                  </Button>
+                ) : (
+                  <>
+                    <Button size="sm" variant="bright" disabled={busy || !dirty} onClick={() => void save()}>
+                      {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                      {t('custom.save')}
+                    </Button>
+                    {/* Отмена возвращает текст из файла: правка — черновик,
+                        и бросить его должно быть так же просто, как начать. */}
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => {
+                        setText(saved)
+                        setEditing(false)
+                      }}
+                    >
+                      {t('common.cancel')}
+                    </Button>
+                  </>
+                )}
                 {/* Файл лежит в папке пакета zapret: иногда проще открыть его
-                    проводником, чем вспоминать путь. */}
+                    проводником, чем вспоминать путь. Кнопка прибита к правому
+                    краю — вспомогательное действие не толкается с главными. */}
                 <Button
                   size="sm"
                   variant="outline"
+                  className="ml-auto"
                   disabled={busy}
                   onClick={() => void window.hub.shell.openPath('zapret')}
                   title={zapret?.dir}

@@ -189,4 +189,10 @@ FunctionEnd
   ; Свою запись снимаем.
   SetRegView 64
   DeleteRegKey HKLM "Software\Zapret Hub"
+  ; Автозапуск: запись в Run и метка диспетчера задач уходят вместе с
+  ; программой — в списке автозагрузки не остаётся и выключенного призрака.
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ZapretHub"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "ZapretHub"
+  ; И задача-подъёмник прав из планировщика.
+  ExecWait '"$SYSDIR\schtasks.exe" /delete /tn ZapretHub /f'
 !macroend

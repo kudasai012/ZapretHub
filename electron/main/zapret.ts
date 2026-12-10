@@ -22,6 +22,7 @@ import {
   killForeignProcesses,
   killOrphanGuardians,
   pidsByName,
+  queryDriverService,
   queryService,
   releaseWinDivert,
   removeService,
@@ -177,6 +178,14 @@ export const WINDIVERT_BUSY_EXIT = 10
 /** Так Windows сообщает, что процесс снят извне: нашим сторожем или человеком. */
 const KILLED_EXIT_CODES = [0x40010004, 0xc000013a]
 
+/**
+ * 0xC0000142 — процесс убит на самом старте, ещё до инициализации. Так
+ * выглядит winws, попавший под добивание дозорного прежней копии программы
+ * (та самая история «закрыл программу, открыл снова — обход не стартует»).
+ * Это не поломка пакета, поэтому запуск стоит повторить.
+ */
+const EARLY_KILLED_EXIT = 0xc0000142
+
 /** winws не нашёл файл: «could not read ^!», «cannot access ipset file 'x'». */
 const MISSING_FILE = /(?:could not read|cannot (?:access|open)|could not open)\s+(.+?)\s*$/i
 
@@ -204,6 +213,8 @@ function missingFileName(line: string): string {
  * компьютер. Теперь такие отзывы повторяются с паузой.
  */
 const BUSY_FILTER = /фильтр WinDivert занят|другая копия winws|error opening filter|same filter/i
+/** Маркер «убит на самом старте»: такой запуск тоже повторяем. */
+const EARLY_KILLED = /на самом старте/
 
 /**
  * Что сказать, если фильтр так и не отдали.
@@ -257,12 +268,17 @@ const HEAL_REPAIR_EVERY = 3
  * Это не ошибка: попытки продолжаются и после совета — зависшее ядро может
  * отдать фильтр в любой момент, и обход поднимется сам.
  */
-const HEAL_NOTICE_MS = Number(process.env.ZAPRET_HUB_HEAL_NOTICE_MS) || 5 * 60 * 1000
+// Минуту молчим и пробуем сами: короткий затык ядра — дело обычное, и
+// пугать человека раньше времени незачем. Но пять минут «запускается» без
+// единого слова — это уже не задержка, а зависшая служба драйвера, и про
+// перезагрузку надо сказать честно, а не оставлять гадать.
+const HEAL_NOTICE_MS = Number(process.env.ZAPRET_HUB_HEAL_NOTICE_MS) || 60 * 1000
 
-/** Мягкий совет при долгом долечивании: подсказка рядом со статусом, не пугалка. */
+/** Совет при долгом долечивании: рядом со статусом, без красной пугалки. */
 const HEAL_HINT =
-  'Windows никак не отдаёт сетевой фильтр (зависла служба драйвера WinDivert). ' +
-  'Zapret Hub продолжает пробовать сам; если ждать некогда — поможет перезагрузка компьютера.'
+  'Windows больше минуты не отдаёт сетевой фильтр — зависла служба драйвера WinDivert. ' +
+  'Программа продолжает пробовать сама, но надёжнее всего перезагрузить компьютер: ' +
+  'после перезагрузки обход запускается сразу.'
 
 /** Сколько ждём освобождения фильтра перед повтором (по номеру попытки). */
 const FILTER_RETRY_WAIT_MS = [1500, 3000, 6000]
@@ -286,6 +302,8 @@ function filterRetryWait(attempt: number): number {
  */
 export function winwsFailureReason(output: string[], code?: number | null): string {
   if (code === WINDIVERT_BUSY_EXIT) return 'фильтр WinDivert занят прежней копией winws'
+  if (code === EARLY_KILLED_EXIT)
+    return 'процесс остановлен на самом старте — это добивание прошлой копии, повторяю запуск'
   if (code != null && KILLED_EXIT_CODES.includes(code)) return 'процесс снят извне — это не падение'
   for (const line of output) {
     const missing = missingFileName(line)
@@ -896,8 +914,22 @@ export class ZapretComponent {
     })
   }
 
+  /**
+   * Имя списка — это имя файла, а не путь: «../../» здесь не место, читаем
+   * и пишем только внутри lists/.
+   */
+  private listFilePath(name: string): string {
+    // Имя списка — чистое имя файла: ни «/», ни «\» (на POSIX basename слэш
+    // внутри имени не режет, а для проверки он разделитель), ни чужого
+    // расширения.
+    if (name.includes('/') || name.includes('\\') || !name.toLowerCase().endsWith('.txt')) {
+      throw new ZapretError(`Недопустимое имя списка: ${name}`)
+    }
+    return path.join(this.listsDir, name)
+  }
+
   readUserList(name: string): string {
-    const file = path.join(this.listsDir, name)
+    const file = this.listFilePath(name)
     if (!fs.existsSync(file)) return ''
     return fs.readFileSync(file, 'utf8')
   }
@@ -949,7 +981,7 @@ export class ZapretComponent {
   }
 
   writeUserList(name: string, text: string): void {
-    const file = path.join(this.listsDir, name)
+    const file = this.listFilePath(name)
     fs.mkdirSync(path.dirname(file), { recursive: true })
     const content = text && !text.endsWith('\n') ? `${text}\n` : text
     fs.writeFileSync(file, content, 'utf8')
@@ -988,6 +1020,23 @@ export class ZapretComponent {
 
   /** Идёт цикл запуска с повторами (start) или фоновое долечивание. */
   private starting = false
+
+  /**
+   * «Следующий запуск — продолжение перезапуска»: внешние проверки (служба,
+   * чужие копии, метки времени) уже сделаны до остановки и не менялись, а
+   * их повтор — секунды ожидания на ровном месте. Ставится внутри задания
+   * restart() и забирается первым действием startInner(), поэтому в чужой
+   * запуск просочиться не может.
+   */
+  private skipPrechecks = false
+
+  /**
+   * «Стоп» попросили, пока запуск ещё идёт: цикл повторов и ожидания
+   * сворачиваются на ближайшей отметке, а не после всех попыток. Флаг
+   * ставится синхронно в stop(), до очереди, — иначе «остановить» прогон
+   * диагностики ждал бы весь цикл запуска.
+   */
+  private startAbort = false
 
   /**
    * Фоновое долечивание фильтра: таймер, поколение (остановка и новый запуск
@@ -1076,10 +1125,10 @@ export class ZapretComponent {
   /**
    * Кто сейчас держит фильтр WinDivert: чужие копии winws и служба драйвера.
    */
-  private async filterState(): Promise<{ pids: number[]; state: ServiceState }> {
+  private async filterState(): Promise<{ pids: number[]; state: ServiceState | 'DELETE_PENDING' }> {
     const own = this.ownPids()
     const pids = (await winwsPids()).filter((pid) => !own.has(pid))
-    const states = await Promise.all(WINDIVERT_SERVICES.map((name) => queryService(name)))
+    const states = await Promise.all(WINDIVERT_SERVICES.map((name) => queryDriverService(name)))
     return { pids, state: states.find(holdsFilter) ?? 'NOT_FOUND' }
   }
 
@@ -1094,6 +1143,7 @@ export class ZapretComponent {
   private async waitForFilterFree(budgetMs: number): Promise<{ free: boolean; waited: number }> {
     const startedAt = Date.now()
     for (;;) {
+      if (this.startAbort) return { free: false, waited: Date.now() - startedAt }
       const { pids, state } = await this.filterState()
       if (pids.length === 0 && !holdsFilter(state)) {
         return { free: true, waited: Date.now() - startedAt }
@@ -1138,6 +1188,19 @@ export class ZapretComponent {
     return after.free
   }
 
+  /**
+   * Ждёт, пока ядро отдаст фильтр WinDivert после остановки winws.
+   *
+   * Публичная обёртка для stopAll(): выход программы гасит обходы силой
+   * дозорных, и мгновенная смерть hub при живом winws попадает чиновнику
+   * службы драйвера посреди её остановки — служба застревает «запускается»,
+   * и фильтр занят до перезагрузки. stopInner вызывает её же, когда
+   * остановка идёт штатным путём.
+   */
+  async waitForFilterReleased(): Promise<void> {
+    await this.releaseAfterStop()
+  }
+
   private async releaseAfterStop(): Promise<void> {
     const quick = await this.waitForFilterFree(FILTER_POLL_MS)
     if (quick.free) return
@@ -1157,6 +1220,10 @@ export class ZapretComponent {
       args: parsed.args,
       cwd: this.dir,
       logName: 'zapret.log',
+      // Дозорный дождётся остановки драйвера фильтра после добития winws:
+      // прибитый вслепую (диспетчер задач) hub не успевает отпустить фильтр
+      // сам, а застрявшая STOP_PENDING — это вечное «запускается» потом.
+      driverServices: WINDIVERT_SERVICES,
       onLog: (line) => {
         output.push(line)
         this.tail.push(line)
@@ -1194,6 +1261,12 @@ export class ZapretComponent {
     const window = startWatchMs(configStore.get().zapret.ipsetMode)
     const deadline = Date.now() + window
     while (Date.now() < deadline) {
+      if (this.startAbort) {
+        // «Стоп» пришёл посреди подъёма: живой процесс гасим сами, он уже
+        // никому не нужен — оставлять его значит запустить обход мимо стопа.
+        await this.proc.stop()
+        return { ok: false, reason: 'запуск остановлен' }
+      }
       const status = this.proc.currentStatus
       if (status === 'crashed') {
         return {
@@ -1256,9 +1329,14 @@ export class ZapretComponent {
   private async startInner(): Promise<{ ok: boolean; reason: string }> {
     // Новый запуск гасит прежнее фоновое долечивание: теперь командует оно.
     this.healStop()
+    this.startAbort = false
+    // «Я — продолжение перезапуска» забираем сразу, чтобы флаг не жил дальше
+    // этого вызова ни при каком исходе.
+    const quick = this.skipPrechecks
+    this.skipPrechecks = false
     this.starting = true
     try {
-      return await this.startWithRepairs()
+      return await this.startWithRepairs(quick)
     } finally {
       // Если запуск ушёл в фоновое долечивание, «запускается» держит оно само
       // — до успеха или пока человек не остановит.
@@ -1266,7 +1344,7 @@ export class ZapretComponent {
     }
   }
 
-  private async startWithRepairs(): Promise<{ ok: boolean; reason: string }> {
+  private async startWithRepairs(quick = false): Promise<{ ok: boolean; reason: string }> {
     if (this.isRunning()) return { ok: true, reason: '' }
     const startedAt = Date.now()
     this.reason = ''
@@ -1285,36 +1363,50 @@ export class ZapretComponent {
       return { ok: false, reason: this.reason }
     }
 
-    // Проверки идут вместе, а не гуськом: каждая раньше была отдельным
-    // обращением к системе (свой PowerShell), и в сложении они давали секунды
-    // ожидания на ровном месте — человек нажимал «запустить» и ждал.
-    const [conflict] = await Promise.all([
-      this.serviceConflict(),
-      this.killForeign(),
-      // Метки времени нужны до запуска winws, но готовить их можно заодно с
-      // остальным: это независимые вещи.
-      enableTcpTimestamps()
-    ])
-    if (conflict) {
-      this.reason = `служба Windows «zapret» активна (${conflict})`
-      this.log(`${this.reason} — уберите её, иначе winws.exe не запустится`)
-      return { ok: false, reason: this.reason }
-    }
+    if (quick) {
+      // Перезапуск по смене настройки (стратегия, списки, фильтр): остановка
+      // уже дождалась свободного фильтра, а службу, чужие копии и метки
+      // времени проверяли при прошлом запуске — за эти мгновения они не
+      // менялись. Пропускаем их, иначе каждый перезапуск платит секунды за
+      // то, что уже известно. Фильтр, впрочем, смотрим всё равно: вдруг
+      // ядро не успело отдать его даже после ожидания остановки.
+      const beforeStart = await this.filterState()
+      if (beforeStart.pids.length === 0 && holdsFilter(beforeStart.state)) {
+        await this.repairFilter('перед перезапуском')
+      }
+    } else {
+      // Проверки идут вместе, а не гуськом: каждая раньше была отдельным
+      // обращением к системе (свой PowerShell), и в сложении они давали
+      // секунды ожидания на ровном месте — человек нажимал «запустить» и ждал.
+      const [conflict] = await Promise.all([
+        this.serviceConflict(),
+        this.killForeign(),
+        // Метки времени нужны до запуска winws, но готовить их можно заодно с
+        // остальным: это независимые вещи.
+        enableTcpTimestamps()
+      ])
+      if (conflict) {
+        this.reason = `служба Windows «zapret» активна (${conflict})`
+        this.log(`${this.reason} — уберите её, иначе winws.exe не запустится`)
+        return { ok: false, reason: this.reason }
+      }
 
-    // Фильтр чиним до запуска, а не после первого провала. Если драйвер
-    // застрял ещё в прошлой сессии (программу закрыли, едва она погасила
-    // winws), первый winws всё равно упрётся в него: загрузит списки, дойдёт
-    // до открытия фильтра и выйдет с кодом 10. Раньше на это уходили все
-    // четыре попытки, и человек видел «занят прежней копией» на чистой машине.
-    const beforeStart = await this.filterState()
-    if (beforeStart.pids.length === 0 && holdsFilter(beforeStart.state)) {
-      // Чужой обход живёт на том же драйвере: снимать драйвер под ним нельзя,
-      // это его работа, а не наша помеха.
-      const alien = await pidsByName('goodbyedpi')
-      if (alien.length > 0) {
-        this.log(`фильтр держит чужой обход (goodbyedpi, PID ${alien.join(', ')}) — драйвер не трогаю`)
-      } else {
-        await this.repairFilter('до запуска')
+      // Фильтр чиним до запуска, а не после первого провала. Если драйвер
+      // застрял ещё в прошлой сессии (программу закрыли, едва она погасила
+      // winws), первый winws всё равно упрётся в него: загрузит списки,
+      // дойдёт до открытия фильтра и выйдет с кодом 10. Раньше на это уходили
+      // все четыре попытки, и человек видел «занят прежней копией» на чистой
+      // машине.
+      const beforeStart = await this.filterState()
+      if (beforeStart.pids.length === 0 && holdsFilter(beforeStart.state)) {
+        // Чужой обход живёт на том же драйвере: снимать драйвер под ним
+        // нельзя, это его работа, а не наша помеха.
+        const alien = await pidsByName('goodbyedpi')
+        if (alien.length > 0) {
+          this.log(`фильтр держит чужой обход (goodbyedpi, PID ${alien.join(', ')}) — драйвер не трогаю`)
+        } else {
+          await this.repairFilter('до запуска')
+        }
       }
     }
 
@@ -1345,6 +1437,10 @@ export class ZapretComponent {
     // почти всегда хватает второй попытки, и обход включается сам.
     let released = false
     for (let attempt = 1; attempt <= START_ATTEMPTS; attempt += 1) {
+      if (this.startAbort) {
+        this.reason = 'запуск остановлен'
+        return { ok: false, reason: this.reason }
+      }
       const started = await this.spawnWinws(parsed)
       if (started.ok) {
         // Причина при удачном запуске бывает: процесс жив, но не подтвердил
@@ -1355,7 +1451,9 @@ export class ZapretComponent {
       }
       this.reason = started.reason
       this.log(`не запустился: ${started.reason}`)
-      if (!BUSY_FILTER.test(started.reason)) return { ok: false, reason: started.reason }
+      if (!BUSY_FILTER.test(started.reason) && !EARLY_KILLED.test(started.reason)) {
+        return { ok: false, reason: started.reason }
+      }
       if (attempt >= START_ATTEMPTS) break
 
       // Сначала убираем владельцев фильтра: чужие копии winws и дозорных
@@ -1501,13 +1599,55 @@ export class ZapretComponent {
   }
 
   async stop(): Promise<{ ok: boolean; reason: string }> {
+    // Флаг ставим синхронно, до очереди: идущий запуск свернётся на
+    // ближайшей отметке, и остановка не ждёт его хвост.
+    this.startAbort = true
     return this.serialize(() => this.stopInner())
+  }
+
+  /**
+   * Перезапуск одной командой: остановка и запуск идут в одном задании
+   * очереди, без окна между ними.
+   *
+   * Интерфейс раньше собирал перезапуск из stop() + start(): между двумя
+   * вызовами IPC человек мог нажать «Запустить», и тогда наш start() видел
+   * «уже запущено» и молча выходил — обход оставался на старой настройке,
+   * а экран говорил «применено». Здесь такого окна нет.
+   *
+   * Остановка внутри сама дожидается освобождения фильтра WinDivert
+   * (stopInner → releaseAfterStop), поэтому запуск после неё не упирается
+   * в «фильтр занят прежней копией winws».
+   */
+  async restart(): Promise<{ ok: boolean; reason: string }> {
+    this.startAbort = true
+    return this.serialize(async () => {
+      const stopped = await this.stopInner()
+      if (!stopped.ok) return stopped
+      // «Стоп», нажатый посреди нашей остановки: stopInner снимает флаг в
+      // своём начале, поэтому поднятый сейчас — чужой и свежий. Уважаем его:
+      // не запускаем. Иначе startInner погасил бы флаг и поднял winws на
+      // фильтре, чьё освобождение мы как раз оборвали, — ровно та гонка,
+      // ради которой всё затевалось. Стоящий за нами в очереди «стоп»
+      // добьёт остатки сам.
+      if (this.startAbort) return { ok: false, reason: 'запуск остановлен' }
+      // Флаг «следующий запуск — продолжение перезапуска» ставим здесь, в
+      // самом задании: снаружи его мог бы перехватить чужой «стоп», и тогда
+      // флаг протёк бы в посторонний запуск. startInner забирает его первым
+      // же действием, так что утечки нет и при ошибках.
+      this.skipPrechecks = true
+      return this.startInner()
+    })
   }
 
   private async stopInner(): Promise<{ ok: boolean; reason: string }> {
     // Остановка гасит и фоновое долечивание: человек сказал «стоп».
     this.healStop()
     this.starting = false
+    // Флаг прерывания снимаем: запуск, которому он был адресован, уже свернулся
+    // (мы за ним в очереди), а собственные ожидания остановки — освобождение
+    // фильтра — обязаны дожидаться конца, иначе следующий старт упрётся в
+    // занятый фильтр.
+    this.startAbort = false
     const wasRunning = this.proc !== null
     await this.proc?.stop()
     this.proc = null

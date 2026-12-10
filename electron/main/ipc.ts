@@ -42,9 +42,12 @@ import {
   applyAppUpdate,
   applyComponentUpdate,
   findComponentVersion,
+  searchComponentVersions,
   installComponentVersion,
   listComponentVersions,
-  reinstallApp
+  reinstallApp,
+  removeComponent,
+  programUpdateRunning
 } from './updater'
 import type { BrowserId } from './browsers'
 import { BROWSER_NAMES, DOH_PROVIDERS, applyBrowsersDoh } from './browsers'
@@ -68,13 +71,29 @@ export function attachServices(next: Services): void {
  * нашлось, интерфейс узнаёт о нём сам и может показать плашку — незачем
  * заставлять человека искать её в настройках.
  */
+/**
+ * Подпись последнего объявленного набора: «что нового и какой версии».
+ *
+ * Постоянное слежение зовёт проверку раз в минуту: слать события каждый раз
+ * значило бы дёргать интерфейс на ровном месте. Объявляем, только когда
+ * набор изменился — нашлось новое, обновились, пропало. Кнопка «Проверить»
+ * (force) объявляет всегда: человек ждёт ответа на своё действие.
+ */
+let announcedSignature = ''
+
 export async function announceUpdates(
   force: boolean
 ): Promise<{ checked: UpdateInfo[]; versions: ComponentVersion[]; app: AppUpdateInfo | null }> {
   const checked = await checkComponents(services.zapret, services.tgws, force)
-  for (const info of checked) emit('update:available', info)
   const app = await checkApp(force)
-  if (app) emit('app-update:available', app)
+  const signature = [...checked.map((info) => `${info.key}@${info.latest}`), app ? `app@${app.latest}` : '']
+    .filter(Boolean)
+    .join(';')
+  if (force || signature !== announcedSignature) {
+    announcedSignature = signature
+    for (const info of checked) emit('update:available', info)
+    if (app) emit('app-update:available', app)
+  }
   broadcastAll()
   return { checked, versions: componentVersions(services.zapret, services.tgws), app }
 }
@@ -237,6 +256,17 @@ export function registerIpc(): void {
   }
 
   ipcMain.handle('zapret:setStrategy', (_event, name: string) => {
+    // Во время прогона стратегия в конфиге — рабочая переменная прогона:
+    // после каждой проверки он пишет туда «прежнюю» и затёр бы этот выбор.
+    // Отказываем честно — повторить можно сразу по концу проверки.
+    if (sweep.busy) {
+      throw new Error('идёт проверка стратегий — выбрать можно по её концу')
+    }
+    // Имя стратегии — имя .bat-файла в папке пакета, а не путь: «../» в нём
+    // читал бы чужие файлы как стратегию.
+    if (typeof name !== 'string' || name.includes('\\') || name.includes('/') || !name.toLowerCase().endsWith('.bat')) {
+      throw new Error(`недопустимое имя стратегии: ${String(name)}`)
+    }
     configStore.get().zapret.strategy = name
     saveConfig()
     const snapshot = services.zapret.snapshot()
@@ -300,28 +330,41 @@ export function registerIpc(): void {
   // ---------------------------------------------------------------- tgws
   ipcMain.handle('tgws:snapshot', () => services.tgws.snapshot())
   ipcMain.handle('tgws:saveSettings', (_event, patch: Record<string, unknown>) => {
-    const target = configStore.get().tgws as unknown as Record<string, unknown>
-    const key: Record<string, string> = {
-      host: 'host', port: 'port', secret: 'secret', dcIp: 'dcIp', bufKb: 'bufKb',
-      poolSize: 'poolSize', verbose: 'verbose', cfproxy: 'cfproxy', forceTestDc: 'forceTestDc',
-      noSecure: 'noSecure', checkUpdates: 'checkUpdates', logMaxMb: 'logMaxMb'
-    }
-    for (const [name, value] of Object.entries(patch)) {
-      const mapped = key[name]
-      if (mapped) target[mapped] = value
-    }
-    saveConfig()
+    // Пишем через общий путь: patch прогоняет заплатку через normalize, и
+    // числа из полей ввода проходят clampInt. Раньше здесь было присваивание
+    // напрямую в объект конфига: NaN из стёртого числового поля ложился в
+    // config.json как null, а порт 999999 доживал до перезапуска программы.
+    // Неизвестные ключи заплатки normalize отбрасывает сам.
+    const saved = configStore.patch({ tgws: patch ?? {} })
+    emit('config:changed', saved)
     const snapshot = services.tgws.snapshot()
     emit('tgws:state', snapshot)
     return snapshot
   })
 
   // ---------------------------------------------------------------- процессы
+  // Пока идёт установка обновления программы, обход включать нельзя:
+  // поднятый в этот момент winws установщик прибьёт вместе с программой
+  // (taskkill), и после обновления фильтр останется занятым — вечное
+  // «запускается». Возвращаем отказ, а не тихий запрет: окно сбоя рендерер
+  // на «остановлен» не показывает.
+  const updatingBlock = (): { ok: boolean; reason: string } | null =>
+    programUpdateRunning()
+      ? { ok: false, reason: 'обход остановлен: идёт установка обновления программы' }
+      : null
+
   const startOne = async (key: ComponentKey): Promise<{ ok: boolean; reason: string }> => {
+    const blocked = updatingBlock()
+    if (blocked) {
+      emit('toast', { kind: 'warning', text: blocked.reason })
+      return blocked
+    }
     const component = componentOf(key)
     const result = await component.start()
     broadcastAll()
-    if (!result.ok) {
+    // «запуск остановлен» — это не сбой, а чужое действие: человек сам
+    // нажал «стоп», пока шёл запуск. Окном с ошибкой это встречать нельзя.
+    if (!result.ok && !/остановлен/.test(result.reason)) {
       notice(
         'start',
         key === 'zapret' ? 'Не удалось включить zapret' : 'Не удалось включить TG WS Proxy',
@@ -356,11 +399,65 @@ export function registerIpc(): void {
     return result.ok ? ok() : fail(result.reason)
   })
 
-  ipcMain.handle('process:startAll', async () => {
-    const z = await services.zapret.start()
-    const t = await services.tgws.start()
+  // Перезапуск — одна команда, а не stop + start из интерфейса: между двумя
+  // вызовами есть окно, куда вклинивается чужое действие, и «перезапуск»
+  // молча превращался в «осталось на старой настройке». Здесь остановка и
+  // запуск — одно задание очереди компонента, и запуск идёт только после
+  // полной остановки с освобождённым фильтром.
+  ipcMain.handle('process:restart', async (_event, key: ComponentKey) => {
+    const blocked = updatingBlock()
+    if (blocked) {
+      emit('toast', { kind: 'warning', text: blocked.reason })
+      return blocked
+    }
+    // Во время прогона стратегий или проверки с главной winws занят замерами:
+    // перезапуск убьёт его посреди проверки, и результаты станут мусором.
+    // Настройка уже записана в конфиг — она применится сама по концу
+    // проверки, когда та поднимет обход обратно.
+    if (sweep.busy || probeBusy) {
+      return fail('идёт проверка — настройка применится по её концу')
+    }
+    if (key !== 'zapret') {
+      const component = componentOf(key)
+      const stopped = await component.stop()
+      if (!stopped.ok) {
+        broadcastAll()
+        return fail(stopped.reason)
+      }
+      return startOne(key)
+    }
+    const result = await services.zapret.restart()
     broadcastAll()
-    if (!z.ok) notice('start', 'Не удалось включить zapret', z.reason || 'причина не названа', winwsTail('zapret') || 'zapret')
+    if (!result.ok) {
+      // «запуск остановлен» — человек сам нажал «стоп» посреди перезапуска:
+      // это не сбой, и окном с ошибкой такое встречать нельзя.
+      if (!/остановлен/.test(result.reason)) {
+        notice('start', 'Не удалось перезапустить zapret', result.reason || 'причина не названа', winwsTail('zapret') || 'zapret')
+      }
+      return fail(result.reason)
+    }
+    if (result.reason) emit('toast', { kind: 'warning', text: result.reason })
+    return ok()
+  })
+
+  ipcMain.handle('process:startAll', async () => {
+    const blocked = updatingBlock()
+    if (blocked) {
+      emit('toast', { kind: 'warning', text: blocked.reason })
+      return blocked
+    }
+    // Только то, что установлено: отсутствующий компонент — это не поломка,
+    // и мастер-кнопка не должна ни докачивать его, ни встречать окном
+    // «компонент не установлен». Человек мог удалить второй нарочно.
+    const anyInstalled = services.zapret.installed() || services.tgws.installed()
+    if (!anyInstalled) {
+      emit('toast', { kind: 'warning', text: 'Компоненты не установлены — скачайте их на странице «Компоненты»' })
+      return fail('компоненты не установлены')
+    }
+    const z = services.zapret.installed() ? await services.zapret.start() : { ok: true, reason: '' }
+    const t = services.tgws.installed() ? await services.tgws.start() : { ok: true, reason: '' }
+    broadcastAll()
+    if (!z.ok && !/остановлен/.test(z.reason)) notice('start', 'Не удалось включить zapret', z.reason || 'причина не названа', winwsTail('zapret') || 'zapret')
     if (!t.ok) notice('start', 'Не удалось включить TG WS Proxy', t.reason || 'причина не названа', 'tgws')
     const reasons = [z.reason, t.reason].filter(Boolean)
     return z.ok || t.ok ? ok(reasons.join('; ')) : fail(reasons.join('; ') || 'ничего не запустилось')
@@ -380,10 +477,49 @@ export function registerIpc(): void {
   })
 
   ipcMain.handle('diagnostics:saveTargets', (_event, lines: string[]) => {
+    // Во время прогона цели не меняются: наполовину новый список дал бы
+    // наполовину чужие замеры, и итог по стратегиям врал бы. Интерфейс сам
+    // запирает правку, это страховка на случай гонки.
+    if (sweep.busy || probeBusy) {
+      return {
+        ok: false,
+        reason: 'идёт проверка — цели меняются после её конца',
+        targets: configStore.get().zapret.diagTargets
+      }
+    }
     const cleaned = lines.map((line) => line.trim()).filter((line) => line.length > 0).slice(0, 48)
+    // Проверяем до записи: опечатка в цели — это сломанная проверка для всех
+    // стратегий, и молча принять её значит показывать человеку неправду.
+    const badLines: string[] = []
+    const names: string[] = []
+    let duplicate = ''
+    for (const line of cleaned) {
+      const parsed = parseTarget(line)
+      if (!parsed) {
+        badLines.push(line)
+        continue
+      }
+      const key = parsed.name.toLowerCase()
+      if (names.includes(key)) duplicate = parsed.name
+      else names.push(key)
+    }
+    if (badLines.length > 0) {
+      return {
+        ok: false,
+        reason: `не разобрать: ${badLines.slice(0, 2).join('; ')}${badLines.length > 2 ? '…' : ''} — строка должна быть «Имя = https://адрес» или просто адресом`,
+        targets: configStore.get().zapret.diagTargets
+      }
+    }
+    if (duplicate) {
+      return {
+        ok: false,
+        reason: `название «${duplicate}» встречается дважды — каждой цели нужно своё имя`,
+        targets: configStore.get().zapret.diagTargets
+      }
+    }
     configStore.get().zapret.diagTargets = cleaned.length > 0 ? cleaned : [...DEFAULT_DIAG_TARGETS]
     saveConfig()
-    return configStore.get().zapret.diagTargets
+    return { ok: true, reason: '', targets: configStore.get().zapret.diagTargets }
   })
 
   ipcMain.handle('diagnostics:checkOne', async (_event, line: string) => {
@@ -418,6 +554,11 @@ export function registerIpc(): void {
    * паузами: фильтр WinDivert освобождает ядро не мгновенно.
    */
   ipcMain.handle('diagnostics:testStrategy', async (_event, strategy: string) => {
+    // Те же ворота, что у прогона набора: два прогона на одном winws
+    // сбивают замеры друг друга.
+    if (sweep.busy || probeBusy) {
+      throw new Error('идёт проверка — повторите по её концу')
+    }
     const previous = configStore.get().zapret.strategy
     const wasRunning = services.zapret.isRunning()
 
@@ -448,6 +589,9 @@ export function registerIpc(): void {
     await services.zapret.stop()
     configStore.get().zapret.strategy = previous
     configStore.save()
+    // Обход работал до проверки — он должен работать и после: поднимаем его
+    // с прежней стратегией, иначе «проверить одну» молча гасила обход.
+    if (wasRunning) await services.zapret.start()
 
     const finalResults = results
     emit('strategy:done', { strategy, results: finalResults })
@@ -468,9 +612,15 @@ export function registerIpc(): void {
     if (sweep.busy) return { ok: false, reason: 'busy', results: [] }
     if (probeBusy) return { ok: false, reason: 'busy', results: [] }
     probeBusy = true
+    const wasRunning = services.zapret.isRunning()
     try {
-      if (services.zapret.isRunning()) {
-        return { ok: true, reason: '', results: await checkAll() }
+      // Отмены здесь нет нарочно: обрыв посреди замеров путал человека
+      // (после «стопа» панель писала «обход стоит») и оставлял поднятый ради
+      // проверки winws догорать в фоне. Замеры короткие — добегают до конца.
+      if (wasRunning) {
+        // Обход уже работает — гасить его нельзя: человек пользуется.
+        const results = await checkAll()
+        return { ok: true, reason: '', results }
       }
       const started = await services.zapret.start()
       if (!started.ok) {
@@ -481,10 +631,12 @@ export function registerIpc(): void {
         }
       }
       const results = await checkAll()
-      await services.zapret.stop()
       return { ok: true, reason: '', results }
     } finally {
       probeBusy = false
+      // Поднимали ради проверки — гасим за собой в любом случае.
+      // Свой (работавший) обход не трогаем.
+      if (!wasRunning) await services.zapret.stop()
     }
   })
 
@@ -496,11 +648,20 @@ export function registerIpc(): void {
     total: sweep.total
   }))
 
-  /** Остановить прогон: до конца текущей стратегии, потом всё вернётся как было. */
+  /** Идёт ли проверка с главной: по этому ответу кнопки Диагностики не запускают вторую работу над тем же winws. */
+  ipcMain.handle('diagnostics:probeStatus', () => ({ busy: probeBusy }))
+
+  /**
+   * Остановить прогон. Резко, а не «добежит текущая стратегия»: сигнал стопа
+   * прерывает ожидания между фазами, а проверяющий winws гасим сразу — висячие
+   * проверки сайтов падают мгновенно, а не по таймауту. Стратегии, до которых
+   * прогон не дошёл (и прерванная), остаются «не проверено».
+   */
   ipcMain.handle('diagnostics:stop', () => {
     if (!sweep.busy) return { ok: false, reason: 'прогон не идёт' }
     sweep.stop = true
     sweep.cancel?.()
+    void services.zapret.stop()
     return { ok: true, reason: '' }
   })
 
@@ -528,6 +689,13 @@ export function registerIpc(): void {
       sweep.stop = false
       sweep.done = 0
       sweep.total = queue.length
+      // Сигнал «стоп»: его ждут долгие фазы прогона (проверка сайтов), чтобы
+      // остановка резала их на месте, а не ждала конца стратегии.
+      let cancelSignal: () => void = () => {}
+      const stopSignal = new Promise<void>((resolve) => {
+        cancelSignal = resolve
+      })
+      sweep.cancel = () => cancelSignal()
       // Работал ли обход до прогона: прогон гасит winws на каждой стратегии,
       // и раньше после него обход просто оставался погашенным, а победитель
       // лежал в конфиге мимо работающего обхода — на экране одно имя,
@@ -541,24 +709,30 @@ export function registerIpc(): void {
           if (sweep.stop) break
           sweep.strategy = strategy
           sweepProgress()
-          const run = await runStrategy(strategy)
+          const run = await runStrategy(strategy, stopSignal)
+          // Прерванная посреди стратегия результата не получает: строка так и
+          // остаётся «не проверено» — честнее, чем половина замеров.
+          if (run.aborted) break
           results[strategy] = run.results
           emit('strategy:progress', { strategy, results: run.results })
           emit('strategy:done', { strategy, results: run.results })
           sweep.done += 1
           sweepProgress()
+          if (sweep.stop) break
         }
 
-        const winner = pickWinner(results, queue)
-        let applied = false
-        if (winner) {
-          configStore.get().zapret.strategy = winner
-          saveConfig()
-          applied = true
-        }
+        // Остановленный прогон победителя не выбирает: предлагать итог по
+        // половине набора — значит врать про «лучшую».
+        const winner = sweep.stop ? null : pickWinner(results, queue)
+        // Победителя больше не применяем молча. Смена стратегии перезапускает
+        // работающий обход, а такое — только с ведома человека: интерфейс
+        // покажет диалог «применить лучшую стратегию?» и применит её сам
+        // (setStrategy + атомарный перезапуск), если человек согласится.
+        // Конфиг здесь и так держит прежнюю стратегию: runStrategy вернул её
+        // после каждой проверки.
+        const applied = false
         // Обход работал до прогона — он должен работать и после: поднимаем
-        // его с записанной стратегией (победившей или прежней, если прогон
-        // остановили до конца). Тогда надпись в интерфейсе и работающий
+        // его с прежней стратегией. Тогда надпись в интерфейсе и работающий
         // winws снова про одно и то же.
         if (wasRunning) {
           await services.zapret.start()
@@ -650,22 +824,29 @@ export function registerIpc(): void {
     }
   })
 
-  ipcMain.handle('updates:check', async (_event, force: boolean) => {
+  ipcMain.handle('updates:check', async (_event, force: boolean, quiet?: boolean) => {
     try {
       const found = await checkComponents(services.zapret, services.tgws, force)
       for (const info of found) emit('update:available', info)
       broadcastAll()
       return { checked: found, versions: componentVersions(services.zapret, services.tgws) }
     } catch (error) {
-      // Сеть может отвалиться в любую секунду, и это не сбой программы:
-      // говорим словами, что не смогли связаться с GitHub.
-      notice(
-        'update',
-        'Не удалось проверить обновления',
-        error instanceof Error ? error.message : String(error),
-        'github.com'
-      )
-      throw error
+      // Сеть может отвалиться в любую секунду, и это не сбой программы.
+      // Фоновая проверка при запуске об этом молчит — человек её не просил,
+      // окном с «не удалось связаться» встречать вход нельзя. Кнопку
+      // «проверить» нажимали руками — там честно говорим, что не вышло.
+      if (!quiet) {
+        notice(
+          'update',
+          'Не удалось проверить обновления',
+          error instanceof Error ? error.message : String(error),
+          'github.com'
+        )
+        throw error
+      }
+      // Тихая проверка всё равно отвечает, что известно: версия с диска есть
+      // в любом случае, а свежая помечена «не удалось узнать».
+      return { checked: [], versions: componentVersions(services.zapret, services.tgws) }
     }
   })
 
@@ -677,10 +858,36 @@ export function registerIpc(): void {
     findComponentVersion(key, String(tag ?? ''))
   )
 
+  ipcMain.handle('updates:searchVersions', (_event, key: ComponentKey, query: string) =>
+    searchComponentVersions(key, String(query ?? ''))
+  )
+
   ipcMain.handle('updates:installVersion', async (_event, key: ComponentKey, tag: string) => {
+    if (key !== 'zapret' && key !== 'tgws') return { ok: false, message: 'неизвестный компонент' }
+    // Посреди проверки стратегий пакет менять нельзя: пробный winws запущен
+    // из этой же папки и держит её файлы — распаковка разорвётся наполовину.
+    if (sweep.busy || probeBusy) return { ok: false, message: 'сначала остановите проверку стратегий' }
     const result = await installComponentVersion(key, tag, services.zapret, services.tgws)
     if (!result.ok) notice('update', `Не удалось установить версию: ${key}`, result.message)
     broadcastAll()
+    return result
+  })
+
+  ipcMain.handle('updates:remove', async (_event, key: ComponentKey) => {
+    // Ключ приходит извне: любое значение, кроме двух известных, — не «tgws
+    // по умолчанию», а отказ, иначе опечатка в вызове стёрла бы чужой компонент.
+    if (key !== 'zapret' && key !== 'tgws') return { ok: false, message: 'неизвестный компонент' }
+    // Посреди проверки стратегий папку стирать нельзя: пробный winws запущен
+    // из неё и держит файлы — стирание разорвётся наполовину.
+    if (sweep.busy || probeBusy) return { ok: false, message: 'сначала остановите проверку стратегий' }
+    // Стоп — внутри removeComponent: сначала гасим процесс, потом стираем
+    // папку, иначе winws держал бы свои файлы и стирание падало наполовину.
+    const result = await removeComponent(key, services.zapret, services.tgws)
+    if (result.ok) {
+      broadcastAll()
+    } else {
+      notice('update', `Не удалось удалить: ${key}`, result.message)
+    }
     return result
   })
 
@@ -701,13 +908,10 @@ export function registerIpc(): void {
   })
 
   ipcMain.handle('app-update:apply', async () => {
-    // Установщик гасит программу и подменяет её файлы. Пока winws.exe работает,
-    // файлы компонентов заняты, и обновление садится посреди установки —
-    // поэтому гасим обходы сами, до запуска установщика (компоненты программы
-    // гасят и при выходе, и здесь).
-    await services?.zapret?.stop()
-    await services?.tgws?.stop()
-    const result = await applyAppUpdate()
+    // Обходы гасит сама установка (applyAppUpdate) до запуска установщика —
+    // убитый установщиком на ходу winws оставляет фильтр занятым, и после
+    // обновления обход не поднимается. Здесь только передаём компоненты.
+    const result = await applyAppUpdate(services.zapret, services.tgws)
     if (result.ok) broadcastAll()
     return result
   })
@@ -763,8 +967,15 @@ export function registerIpc(): void {
    * продолжать работать, пока новый экземпляр не подхватит их. Иначе дозорный
    * принял бы исчезновение программы за аварию и погасил обходы.
    */
-  ipcMain.handle('app:restart', () => {
+  ipcMain.handle('app:restart', async () => {
     logger.write('[hub] перезапуск по просьбе интерфейса')
+    // Обходы гасим штатно, а не бросаем на дозорного: мгновенный выход из
+    // программы с живым winws встречался чиновнику службы драйвера посреди
+    // её остановки — служба застревала «запускается», и фильтр был занят,
+    // пока человек не перезагрузится. Это тот же сценарий, что с
+    // установщиком обновлений.
+    await services?.zapret?.stop()
+    await services?.tgws?.stop()
     services?.zapret?.releaseGuardian()
     services?.tgws?.releaseGuardian()
     app.relaunch()
@@ -791,7 +1002,7 @@ export function registerIpc(): void {
    */
   ipcMain.handle('app:reinstall', async () => {
     logger.write('[hub] переустановка программы по просьбе интерфейса')
-    const result = await reinstallApp()
+    const result = await reinstallApp(services.zapret, services.tgws)
     logger.write(
       `[hub] переустановка: ${result.kind}, ${result.ok ? 'удалось' : 'не удалось'} — ${result.message}`
     )
@@ -812,9 +1023,19 @@ export function registerIpc(): void {
     // Закрываемся чуть погодя: иначе деинсталлятор первым делом спросит,
     // закрыть ли запущенную программу, и человек увидит лишний вопрос.
     setTimeout(() => {
-      services?.zapret?.releaseGuardian()
-      services?.tgws?.releaseGuardian()
-      app.quit()
+      void (async () => {
+        // Удаление убирает за собой всё: папки компонентов сейчас сотрёт
+        // деинсталлятор, и работающий winws не дал бы этого сделать — а сам
+        // остался бы гонять трафик без всякой программы. Службу пакета
+        // снимаем тоже: иначе она осталась бы ссылкой на стёртые файлы.
+        try {
+          await Promise.all([services?.zapret?.stop(), services?.tgws?.stop()])
+          await services?.zapret?.removeService()
+        } catch {
+          /* уходим в любом случае: деинсталлятор ждёт */
+        }
+        app.quit()
+      })()
     }, 900)
     return { ok: true, reason: target }
   })
@@ -859,7 +1080,7 @@ const sweep = {
   strategy: null as string | null,
   done: 0,
   total: 0,
-  /** Попросили остановиться: до конца текущей стратегии и выходим. */
+  /** Попросили остановиться: прерываемся на месте, текущая стратегия обрывается. */
   stop: false,
   cancel: null as (() => void) | null
 }
@@ -870,33 +1091,49 @@ const sweep = {
  *
  * Возвращает результаты проверок и признак, удалось ли запуститься.
  */
-async function runStrategy(strategy: string): Promise<{
+async function runStrategy(
+  strategy: string,
+  stopSignal: Promise<void>
+): Promise<{
   results: DiagnosticsTargetResult[]
   started: boolean
   reason: string
+  /** Прогон остановили посреди стратегии: результата нет, строка «не проверено». */
+  aborted: boolean
 }> {
   const previous = configStore.get().zapret.strategy
   const wasRunning = services.zapret.isRunning()
 
   if (wasRunning) await services.zapret.stop()
+  if (sweep.stop) return { results: [], started: false, reason: '', aborted: true }
   configStore.get().zapret.strategy = strategy
   configStore.save()
 
   const started = await services.zapret.start()
-  // Стратегия не поднялась — результат не выкидываем, а показываем причину
-  // по каждой цели. Пустой список выглядел как «проверок не было» (0% из 0),
-  // хотя проверять было что.
-  const results = started.ok ? await checkAll() : failedTargets(started.reason)
+  // Проверка сайтов — самая длинная фаза: её и режет стоп. Прилетел сигнал —
+  // замеры выкидываем, они оборвались на середине и врать ими нельзя.
+  let results: DiagnosticsTargetResult[] | null
+  if (sweep.stop) {
+    results = null
+  } else if (started.ok) {
+    results = await Promise.race([checkAll(), stopSignal.then(() => null)])
+  } else {
+    // Стратегия не поднялась — результат не выкидываем, а показываем причину
+    // по каждой цели. Пустой список выглядел как «проверок не было» (0% из 0),
+    // хотя проверять было что.
+    results = failedTargets(started.reason)
+  }
+  const aborted = results === null
 
   await services.zapret.stop()
   configStore.get().zapret.strategy = previous
   configStore.save()
 
-  if (!started.ok) {
+  if (!started.ok && !aborted) {
     notice('check', `Стратегия не запустилась: ${strategy}`, started.reason || 'причина не названа')
   }
 
-  return { results, started: started.ok, reason: started.reason }
+  return { results: results ?? [], started: started.ok, reason: started.reason, aborted }
 }
 
 /** Ход прогона: одна стратегия проверена, идёт следующая. */

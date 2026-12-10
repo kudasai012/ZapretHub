@@ -39,7 +39,11 @@ export function componentName(t: Translate, key: string): string {
 export function stateText(t: Translate, snapshot: ComponentSnapshot): string {
   if (!snapshot.installed) return t('common.not_installed')
   const word = t(`home.state_${snapshot.status}`)
-  const reason = snapshot.status === 'crashed' ? snapshot.reason.trim() : ''
+  // Причина нужна не только при «упал»: при долгом «запускается» программа
+  // уже знает, что Windows зависла на фильтре, и совет про перезагрузку
+  // обязан доехать до экрана — иначе человек ждёт вслепую.
+  const tells = snapshot.status === 'crashed' || snapshot.status === 'starting'
+  const reason = tells ? snapshot.reason.trim() : ''
   return reason ? `${word}, ${t('home.state_why', { reason })}` : word
 }
 
@@ -89,9 +93,21 @@ export function verdictOf(t: Translate, parts: (ComponentSnapshot | null)[]): Ve
 
   // Ничего не работает: либо ещё нечего включать, либо просто выключено.
   if (running.length === 0) {
-    return missing.length
-      ? { headline: t('home.by_not_ready'), detail: notes.join(' · '), tone: 'stopped', action: 'install' }
-      : { headline: t('home.by_stopped'), detail: '', tone: 'stopped', action: 'start' }
+    // Скачиваем, только когда установленного нет совсем. Скачан хотя бы
+    // один — мастер-кнопка запускает то, что есть, и не докачивает остальное:
+    // человек мог удалить второй компонент нарочно, и навязывать его обратно
+    // нельзя. Об отсутствующем просто говорим строкой под заголовком.
+    if (idle.length > 0) {
+      return {
+        headline: t('home.by_stopped'),
+        detail: missing.length
+          ? t('home.by_detail_missing', { list: missing.map((item) => componentName(t, item.key)).join(', ') })
+          : '',
+        tone: 'stopped',
+        action: 'start'
+      }
+    }
+    return { headline: t('home.by_not_ready'), detail: notes.join(' · '), tone: 'stopped', action: 'install' }
   }
 
   return running.length === live.length

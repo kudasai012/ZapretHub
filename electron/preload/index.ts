@@ -41,7 +41,16 @@ const EVENT_CHANNELS = [
  */
 function channel(name: string) {
   return async (...args: unknown[]): Promise<unknown> => {
-    const result = await ipcRenderer.invoke(name, ...args)
+    let result: unknown
+    try {
+      result = await ipcRenderer.invoke(name, ...args)
+    } catch (error) {
+      // Electron оборачивает сообщение ошибки, брошенной в обработчике, в
+      // «Error invoking remote method 'канал': Error: …». Человеку нужна
+      // сама причина, а не служебная обёртка.
+      const message = error instanceof Error ? error.message : String(error)
+      throw new Error(message.replace(/^Error invoking remote method '[^']+': (Error: )?/, ''))
+    }
     if (result && typeof result === 'object' && '__error' in (result as Record<string, unknown>)) {
       throw new Error(String((result as Record<string, unknown>).__error))
     }
@@ -55,7 +64,7 @@ const GROUPS: Record<string, readonly string[]> = {
   home: ['snapshot'],
   zapret: ['snapshot', 'setStrategy', 'setGameFilter', 'setIpsetMode', 'setYoutubeWs', 'lists', 'readList', 'writeList', 'readCustomBat', 'writeCustomBat', 'commandLine', 'removeService'],
   tgws: ['snapshot', 'saveSettings'],
-  process: ['start', 'stop', 'startAll', 'stopAll'],
+  process: ['start', 'stop', 'restart', 'startAll', 'stopAll'],
   diagnostics: [
     'targets',
     'saveTargets',
@@ -65,11 +74,12 @@ const GROUPS: Record<string, readonly string[]> = {
     'probeCurrent',
     'probeAll',
     'status',
+    'probeStatus',
     'runQueue',
     'stop'
   ],
   sysdiag: ['run', 'fix'],
-  updates: ['check', 'apply', 'versions', 'findVersion', 'installVersion'],
+  updates: ['check', 'apply', 'versions', 'findVersion', 'searchVersions', 'installVersion', 'remove'],
   // 'apply' здесь обязателен: без него кнопка «Обновить сейчас» в окне релиза
   // зовёт undefined и молча ничего не делает — контракт метод объявляет, а мост
   // его не отдаёт.

@@ -28,7 +28,11 @@ export function parseTarget(line: string): ParsedTarget | null {
   let name = text
   let address = text
   const eq = text.indexOf('=')
-  if (eq !== -1) {
+  // Разделитель — только «Имя = адрес»: знак «=» внутри самого адреса
+  // (например, «https://site/watch?v=123») именем не бывает. Смотрим, что
+  // стоит раньше: схема «://» до «=» значит, это голый адрес с параметрами.
+  const scheme = text.indexOf('://')
+  if (eq !== -1 && (scheme === -1 || eq < scheme)) {
     name = text.slice(0, eq).trim()
     address = text
       .slice(eq + 1)

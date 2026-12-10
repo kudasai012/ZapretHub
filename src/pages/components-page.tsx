@@ -11,6 +11,7 @@ import {
   Globe,
   ListTree,
   Loader2,
+  Pencil,
   Radio,
   RotateCcw,
   Route,
@@ -50,7 +51,8 @@ import {
   DialogTitle
 } from '@/components/ui/dialog'
 import { StatusDot, statusTone } from '@/components/status-dot'
-import { cn } from '@/lib/utils'
+import { TextareaWithFind } from '@/components/find-bar'
+import { cn, useLastShown } from '@/lib/utils'
 import { listNote, listTitle } from '@/lib/list-names'
 import { useAction, useT } from '@/hooks/use-hub'
 import { useRemembered } from '@/lib/utils'
@@ -81,6 +83,13 @@ export function ComponentsPage({
   const [updatesOpen, setUpdatesOpen] = useState(false)
   // Какой компонент сейчас выбирает версию: окно одно на оба.
   const [pickerKey, setPickerKey] = useState<ComponentKey | null>(null)
+  // Какой компонент спрашивает «точно удалить?»: окно одно на оба.
+  // Переустановки здесь нет нарочно: выбор версии — дело настроек.
+  const [removeKey, setRemoveKey] = useState<ComponentKey | null>(null)
+  // Заголовок окна рисуем по последнему показанному: при закрытии removeKey
+  // уже null, а окно ещё гаснет — иначе заголовок пропадал раньше самого окна.
+  const shownRemove = useLastShown(removeKey)
+  const [removeBusy, setRemoveBusy] = useState(false)
   // свёрнутость панелей запоминается: сменил раздел — вернулся, всё как оставил
   const [openZapret, setOpenZapret] = useRemembered('zapret.panel.zapret', true)
   const [openTgws, setOpenTgws] = useRemembered('zapret.panel.tgws', true)
@@ -97,7 +106,7 @@ export function ComponentsPage({
     void refresh()
     const off = window.hub.on('tgws:state', setTgws)
     // версии спрашиваем молча: «Доступно 1.10.4» под названием компонента
-    void checkVersions(false).catch(() => {})
+    void checkVersions(false, true).catch(() => {})
     return off
   }, [refresh])
 
@@ -114,8 +123,11 @@ export function ComponentsPage({
    * Без этого «всё свежее» и «проверить не удалось» выглядели одинаково.
    */
   const checkVersions = useCallback(
-    (force: boolean) =>
-      window.hub.updates.check(force).then((result) => {
+    // quiet — проверка не по просьбе человека (вход на страницу, обновление
+    // после установки): промах сети окном не показываем, версии сами
+    // скажут «не удалось узнать».
+    (force: boolean, quiet = false) =>
+      window.hub.updates.check(force, quiet).then((result) => {
         setAvailable(result.checked)
         setVersions(result.versions)
         return result
@@ -124,8 +136,34 @@ export function ComponentsPage({
   )
 
   const versionsChanged = useCallback(() => {
-    void checkVersions(true)
+    void checkVersions(true, true)
   }, [checkVersions])
+
+  /**
+   * Удалить компонент с диска: папка стирается, обход гаснет, панель
+   * прячется. После удаления версии переспрашиваем: у пустого места нет ни
+   * текущей версии, ни обновлений.
+   */
+  const removeComponentNow = async () => {
+    if (!removeKey) return
+    setRemoveBusy(true)
+    try {
+      const result = await window.hub.updates.remove(removeKey)
+      toast({
+        title: result.ok ? t('upd.remove_done') : t('upd.remove_failed'),
+        description: result.message,
+        variant: result.ok ? 'success' : 'destructive'
+      })
+      if (result.ok) {
+        setRemoveKey(null)
+        onRefresh()
+        void refresh()
+        versionsChanged()
+      }
+    } finally {
+      setRemoveBusy(false)
+    }
+  }
 
   const installed = { zapret: zapret?.installed ?? false, tgws: tgws?.installed ?? false }
   const anyUpdate = available.length > 0
@@ -179,6 +217,35 @@ export function ComponentsPage({
         }}
       />
 
+      {/* Подтверждение удаления: команда стирает папку, поэтому спрашиваем.
+          Кнопки «Переустановить» здесь нет: выбор версии живёт в настройках,
+          а это окно отвечает на один вопрос — стирать или нет. */}
+      <Dialog open={removeKey !== null} onOpenChange={(open) => !open && setRemoveKey(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {shownRemove
+                ? t('comp.remove_title', { name: shownRemove === 'tgws' ? 'tg-ws-proxy' : 'zapret-discord-youtube' })
+                : ''}
+            </DialogTitle>
+            <DialogDescription className="text-xs">{t('comp.remove_body')}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRemoveKey(null)}>
+              {t('common.cancel')}
+            </Button>
+            <Button variant="destructive" disabled={removeBusy} onClick={() => void removeComponentNow()}>
+              {removeBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="h-3.5 w-3.5" />
+              )}
+              {t('upd.remove_confirm')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <ZapretPanel
         config={config}
         zapret={zapret}
@@ -188,6 +255,7 @@ export function ComponentsPage({
         onRefresh={onRefresh}
         onUpdated={versionsChanged}
         onPickVersion={() => setPickerKey('zapret')}
+        onRemove={() => setRemoveKey('zapret')}
         t={t}
       />
 
@@ -199,6 +267,7 @@ export function ComponentsPage({
         onRefresh={onRefresh}
         onUpdated={versionsChanged}
         onPickVersion={() => setPickerKey('tgws')}
+        onRemove={() => setRemoveKey('tgws')}
         lang={config.general.language}
         t={t}
       />
@@ -380,6 +449,10 @@ function PanelHeader({
    * «установлено»: человек видел про себя неправду на первом же кадре.
    */
   const outdated = installed && state?.hasUpdate === true
+  // GitHub молчит — обновлять нечего, а установить компонент можно и из
+  // архива рядом: не прячем кнопку, меняем дело. Раньше вместо «установить»
+  // стояла «обновить», и нажатие умирало в ошибку сети.
+  const installOffline = !installed && state != null && state.known === false && state.unknownReason === 'network'
   const showApply = !installed || outdated
   const knownVersion = version && version !== '—'
   const shownVersion = state?.current || version
@@ -416,10 +489,10 @@ function PanelHeader({
               variant="outline"
               className="h-7 gap-1.5 text-xs"
               onClick={onApply}
-              title={t(!installed ? 'upd.install_one' : 'upd.update_one')}
+              title={t(installOffline ? 'upd.install_offline_hint' : !installed ? 'upd.install_one' : 'upd.update_one')}
             >
               <Download className="h-3 w-3" />
-              {!installed ? t('upd.install_one') : t('upd.update_one')}
+              {installOffline ? t('upd.install_offline') : !installed ? t('upd.install_one') : t('upd.update_one')}
             </Button>
           </span>
         ) : null}
@@ -548,6 +621,7 @@ function ZapretPanel({
   onRefresh,
   onUpdated,
   onPickVersion,
+  onRemove,
   t
 }: {
   config: AppConfig
@@ -560,6 +634,8 @@ function ZapretPanel({
   onUpdated: () => void
   /** Открыть выбор версии вручную. */
   onPickVersion: () => void
+  /** Спросить подтверждение и стереть компонент с диска. */
+  onRemove: () => void
   t: (key: string, params?: Record<string, string | number>) => string
 }) {
   const action = useAction(t)
@@ -618,13 +694,21 @@ function ZapretPanel({
    * каждая такая правка перезапускает обход — или честно говорит, что применится
    * при следующем запуске, если обход сейчас выключен.
    */
-  const restartIfRunning = async (): Promise<{ ok: boolean; reason: string }> => {
-    if (zapret.status !== 'running') return { ok: true, reason: '' }
-    const stopped = await window.hub.process.stop('zapret')
-    if (!stopped.ok) return stopped
-    const started = await window.hub.process.start('zapret')
-    if (started.ok) onRefresh()
-    return started
+  const restartIfRunning = async (): Promise<{ ok: boolean; reason: string; stoppedByUser?: boolean }> => {
+    // «Запускается» — тоже живой: без перезапуска поднимающийся winws
+    // останется со старой настройкой. Пропускаем только честный «остановлен».
+    if (zapret.status === 'stopped') return { ok: true, reason: '' }
+    // Одна команда вместо stop+start: остановка дождётся свободного фильтра
+    // WinDivert, и запуск не упрётся в занятую прежнюю копию.
+    const restarted = await window.hub.process.restart('zapret')
+    // «запуск остановлен» — человек сам нажал «стоп» посреди перезапуска:
+    // это не сбой, но обход теперь стоит, и формулировка на экране должна
+    // быть «применится при следующем запуске», а не «перезапущен».
+    if (!restarted.ok && /остановлен/.test(restarted.reason)) {
+      return { ok: true, reason: '', stoppedByUser: true }
+    }
+    if (restarted.ok) onRefresh()
+    return restarted
   }
 
   /** Правка настройки + перезапуск обхода + честный ответ на экране. */
@@ -636,14 +720,27 @@ function ZapretPanel({
   ) => {
     setBusy(true)
     try {
-      await save()
+      // Запись может отказать (например, стратегия — во время прогона:
+      // прогон пишет её в конфиг сам и затёр бы чужой выбор). Отказ — не
+      // молчим и не роняем промис, а говорим причину.
+      try {
+        await save()
+      } catch (error) {
+        toast({
+          title: t('zapret.restart_failed', { error: error instanceof Error ? error.message : String(error) }),
+          variant: 'destructive'
+        })
+        return
+      }
       onRefresh()
       const result = await restartIfRunning()
       if (!result.ok) {
         toast({ title: t('zapret.restart_failed', { error: result.reason }), variant: 'destructive' })
         return
       }
-      toast({ title: wasRunning ? restarted : stopped, variant: 'success' })
+      // Остановлено самим человеком посреди перезапуска — это ветка
+      // «применится при следующем запуске», как если бы обход и стоял.
+      toast({ title: wasRunning && !result.stoppedByUser ? restarted : stopped, variant: 'success' })
     } finally {
       setBusy(false)
     }
@@ -652,7 +749,7 @@ function ZapretPanel({
   const applyStrategy = async (name: string) => {
     await applyCommandLine(
       () => window.hub.zapret.setStrategy(name),
-      zapret.status === 'running',
+      zapret.status !== 'stopped',
       t('zapret.strategy_restarted', { name }),
       t('zapret.strategy_applied', { name })
     )
@@ -664,7 +761,7 @@ function ZapretPanel({
     if (!listName) return
     await applyCommandLine(
       () => window.hub.zapret.writeList(listName, listText),
-      zapret.status === 'running',
+      zapret.status !== 'stopped',
       t('zapret.list_saved_restarted', { name: listTitle(listName, config.general.language) }),
       t('zapret.list_saved_stopped', { name: listTitle(listName, config.general.language) })
     )
@@ -696,10 +793,14 @@ function ZapretPanel({
           </div>
 
           {!zapret.installed ? (
+            /* Компонент не скачан — настроек нет: переключатели и поля
+               относятся к файлам на диске, которых пока не существует.
+               Скачать можно в любой момент кнопкой в шапке панели. */
             <p className="rounded-md border border-warning/30 bg-warning/5 p-3 text-xs text-muted-foreground">
               {t('components.install_hint')}
             </p>
-          ) : null}
+          ) : (
+          <>
 
           {/* Стратегия: одна кнопка, по щелчку — список, выбираешь нужную.
               Меню рисуем сами и держим его под кнопкой (position: absolute у
@@ -728,7 +829,7 @@ function ZapretPanel({
               onValueChange={(value) => {
                 void applyCommandLine(
                   () => window.hub.zapret.setGameFilter({ mode: value }),
-                  zapret.status === 'running',
+                  zapret.status !== 'stopped',
                   t('zapret.game_restarted', { mode: value }),
                   t('zapret.game_applied', { mode: value })
                 )
@@ -751,24 +852,22 @@ function ZapretPanel({
                   <Label htmlFor="tcp-range" className="text-xs text-muted-foreground">
                     {t('zapret.game_tcp_range')}
                   </Label>
-                  <Input
+                  {/* Как и поля TG WS: запись по Enter или по уходу фокуса,
+                      а не на каждый набранный символ. */}
+                  <CommitInput
                     id="tcp-range"
                     value={zapret.gameTcpRange}
-                    onChange={(event) =>
-                      void action(window.hub.zapret.setGameFilter({ tcp: event.target.value }), {})
-                    }
+                    onCommit={(text) => void action(window.hub.zapret.setGameFilter({ tcp: text }), {})}
                   />
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="udp-range" className="text-xs text-muted-foreground">
                     {t('zapret.game_udp_range')}
                   </Label>
-                  <Input
+                  <CommitInput
                     id="udp-range"
                     value={zapret.gameUdpRange}
-                    onChange={(event) =>
-                      void action(window.hub.zapret.setGameFilter({ udp: event.target.value }), {})
-                    }
+                    onCommit={(text) => void action(window.hub.zapret.setGameFilter({ udp: text }), {})}
                   />
                 </div>
               </div>
@@ -783,7 +882,7 @@ function ZapretPanel({
               onValueChange={(value) => {
                 void applyCommandLine(
                   () => window.hub.zapret.setIpsetMode(value),
-                  zapret.status === 'running',
+                  zapret.status !== 'stopped',
                   t('zapret.ipset_restarted', { mode: value }),
                   t('zapret.ipset_applied', { mode: value })
                 )
@@ -812,7 +911,7 @@ function ZapretPanel({
               onValueChange={(value) => {
                 void applyCommandLine(
                   () => window.hub.zapret.setYoutubeWs(value),
-                  zapret.status === 'running',
+                  zapret.status !== 'stopped',
                   t('zapret.youtube_ws_restarted', { mode: t(`zapret.youtube_ws_${value}`) }),
                   t('zapret.youtube_ws_applied', { mode: t(`zapret.youtube_ws_${value}`) })
                 )
@@ -872,8 +971,9 @@ function ZapretPanel({
                 {/* Высота одна и та же всегда: список длинный, прокрутка
                     своя, а размер поля человек не настраивает — тянуть за
                     угол незачем, и высота не гуляет от списка к списку. */}
-                <textarea
+                <TextareaWithFind
                   ref={listField}
+                  t={t}
                   value={listText}
                   onChange={(event) => setListText(event.target.value)}
                   spellCheck={false}
@@ -921,12 +1021,26 @@ function ZapretPanel({
             <Button
               variant="outline"
               size="sm"
-              onClick={() => void action(window.hub.shell.openPath('components'), {})}
+              onClick={() => void action(window.hub.shell.openPath('zapret'), {})}
             >
               <FolderOpen className="h-3.5 w-3.5" />
               {t('common.open_folder')}
             </Button>
+            {/* Удаление компонента: спрашивает подтверждение. Переустановки
+                здесь нет — выбор версии живёт в настройках. */}
+            <Button
+              variant="outline"
+              size="sm"
+              className="border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive"
+              title={t('comp.remove_hint')}
+              onClick={onRemove}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {t('upd.remove')}
+            </Button>
           </div>
+          </>
+          )}
         </CardContent>
       ) : null}
     </Card>
@@ -943,6 +1057,7 @@ function TgwsPanel({
   onRefresh,
   onUpdated,
   onPickVersion,
+  onRemove,
   lang,
   t
 }: {
@@ -955,13 +1070,32 @@ function TgwsPanel({
   onUpdated: () => void
   /** Открыть выбор версии вручную. */
   onPickVersion: () => void
+  /** Спросить подтверждение и стереть компонент с диска. */
+  onRemove: () => void
   lang: Lang
   t: (key: string, params?: Record<string, string | number>) => string
 }) {
   const action = useAction(t)
+  // DC IP правят в режиме редактирования: поле открыто только за кнопкой
+  // «Редактировать», и пишет оно в черновик — сохранение по кнопке, а не на
+  // каждый набранный символ (раньше каждое нажатие писало конфиг, шлёпало
+  // тост «Конфигурация сохранена» и перерисовывало поле под рукой).
+  const [dcDraft, setDcDraft] = useState<string | null>(null)
 
   if (!tgws) return null
   const settings = tgws.settings
+  /** Поле в режиме черновика показывает черновик, иначе — что лежит в конфиге. */
+  const dcText = dcDraft ?? settings.dcIp.join('\n')
+
+  /** Записать список DC IP из черновика и выйти из режима правки. */
+  const saveDc = (): void => {
+    const lines = (dcDraft ?? '')
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+    setDcDraft(null)
+    update({ dcIp: lines })
+  }
 
   /** Ставит или обновляет компонент; кнопка стоит в шапке панели. */
   const applyUpdate = () => {
@@ -1010,29 +1144,36 @@ function TgwsPanel({
           </div>
 
           {!tgws.installed ? (
+            /* Как и в zapret: компонента нет — и настроек нет, только
+               подсказка, а кнопка скачивания живёт в шапке панели. */
             <p className="rounded-md border border-warning/30 bg-warning/5 p-3 text-xs text-muted-foreground">
               {t('components.install_hint')}
             </p>
-          ) : null}
+          ) : (
+          <>
 
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
               <Label htmlFor="tgws-host">{t('tgws.host')}</Label>
-              <Input
+              {/* Адрес и числовые поля пишутся по Enter или по уходу фокуса —
+                  не на каждый символ: иначе одна цифра порождала стопку
+                  тостов «Конфигурация сохранена». */}
+              <CommitInput
                 id="tgws-host"
                 value={settings.host}
-                onChange={(event) => update({ host: event.target.value })}
+                onCommit={(text) => update({ host: text })}
               />
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="tgws-port">{t('tgws.port')}</Label>
-              <Input
+              <CommitInput
                 id="tgws-port"
                 type="number"
                 min={1}
                 max={65535}
-                value={settings.port}
-                onChange={(event) => update({ port: Number(event.target.value) })}
+                numbersOnly
+                value={String(settings.port)}
+                onCommit={(text) => update({ port: Number(text) })}
               />
             </div>
           </div>
@@ -1040,11 +1181,15 @@ function TgwsPanel({
           <div className="space-y-1.5">
             <Label htmlFor="tgws-secret">{t('tgws.secret')}</Label>
             <div className="flex gap-2">
+              {/* Секрет руками не правят: опечатка в нём ломает прокси молча,
+                  и человек не понимает, почему Telegram не подключается.
+                  Поле только показывает ключ — меняет его кнопка генерации. */}
               <Input
                 id="tgws-secret"
                 value={settings.secret}
                 className="font-mono"
-                onChange={(event) => update({ secret: event.target.value })}
+                readOnly
+                title={t('tgws.secret_readonly')}
               />
               <Button
                 variant="outline"
@@ -1057,6 +1202,7 @@ function TgwsPanel({
                   })
                 }
                 aria-label={t('tgws.generate')}
+                title={t('tgws.generate')}
               >
                 <RotateCcw className="h-3.5 w-3.5" />
               </Button>
@@ -1064,15 +1210,36 @@ function TgwsPanel({
           </div>
 
           <div className="space-y-1.5">
-            <Label htmlFor="tgws-dc">{t('tgws.dc_ip')}</Label>
-            <textarea
+            <div className="flex items-center justify-between gap-2">
+              <Label htmlFor="tgws-dc">{t('tgws.dc_ip')}</Label>
+              {dcDraft === null ? (
+                <Button variant="outline" size="sm" onClick={() => setDcDraft(settings.dcIp.join('\n'))}>
+                  <Pencil className="h-3.5 w-3.5" />
+                  {t('common.edit')}
+                </Button>
+              ) : (
+                <div className="flex gap-2">
+                  <Button variant="ghost" size="sm" onClick={() => setDcDraft(null)}>
+                    {t('common.cancel')}
+                  </Button>
+                  <Button size="sm" onClick={saveDc}>
+                    {t('common.save')}
+                  </Button>
+                </div>
+              )}
+            </div>
+            {/* Без resize: высота фиксированная, уголок за размер не тянет —
+                сами списки адресов уже давно такие же. Вне режима правки
+                поле погашено: оно показывает текущее значение, а менять его
+                может только «Редактировать». */}
+            <TextareaWithFind
+              t={t}
               id="tgws-dc"
-              value={settings.dcIp.join('\n')}
-              onChange={(event) =>
-                update({ dcIp: event.target.value.split('\n').map((line) => line.trim()).filter(Boolean) })
-              }
+              value={dcText}
+              readOnly={dcDraft === null}
+              onChange={(event) => setDcDraft(event.target.value)}
               spellCheck={false}
-              className="h-24 w-full resize-y rounded-md border border-input bg-transparent p-3 font-mono text-xs shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="h-24 w-full resize-none rounded-md border border-input bg-transparent p-3 font-mono text-xs shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             />
           </div>
 
@@ -1083,33 +1250,36 @@ function TgwsPanel({
               <Label htmlFor="tgws-buf" className="text-xs text-muted-foreground">
                 {t('tgws.buf_kb')}
               </Label>
-              <Input
+              <CommitInput
                 id="tgws-buf"
                 type="number"
-                value={settings.bufKb}
-                onChange={(event) => update({ bufKb: Number(event.target.value) })}
+                numbersOnly
+                value={String(settings.bufKb)}
+                onCommit={(text) => update({ bufKb: Number(text) })}
               />
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="tgws-pool" className="text-xs text-muted-foreground">
                 {t('tgws.pool_size')}
               </Label>
-              <Input
+              <CommitInput
                 id="tgws-pool"
                 type="number"
-                value={settings.poolSize}
-                onChange={(event) => update({ poolSize: Number(event.target.value) })}
+                numbersOnly
+                value={String(settings.poolSize)}
+                onCommit={(text) => update({ poolSize: Number(text) })}
               />
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="tgws-log" className="text-xs text-muted-foreground">
                 {t('log.title')} · MB
               </Label>
-              <Input
+              <CommitInput
                 id="tgws-log"
                 type="number"
-                value={settings.logMaxMb}
-                onChange={(event) => update({ logMaxMb: Number(event.target.value) })}
+                numbersOnly
+                value={String(settings.logMaxMb)}
+                onCommit={(text) => update({ logMaxMb: Number(text) })}
               />
             </div>
           </div>
@@ -1174,15 +1344,86 @@ function TgwsPanel({
             <Button
               variant="outline"
               size="sm"
-              onClick={() => void action(window.hub.shell.openPath('components'), {})}
+              onClick={() => void action(window.hub.shell.openPath('tgws'), {})}
             >
               <FolderOpen className="h-3.5 w-3.5" />
               {t('common.open_folder')}
             </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive"
+              title={t('comp.remove_hint')}
+              onClick={onRemove}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {t('upd.remove')}
+            </Button>
           </div>
+          </>
+          )}
         </CardContent>
       ) : null}
     </Card>
+  )
+}
+
+/**
+ * Поле, которое пишет настройку одним событием — по Enter или по уходу
+ * фокуса, — а не на каждый набранный символ.
+ *
+ * Раньше каждое нажатие писало конфиг и шлёпало тост «Конфигурация
+ * сохранена»: чтобы поставить буфер 64 вместо 32, человек получал три тоста
+ * (стёр 3, стёр 2, набрал 64), а поле перерисовывалось под рукой. Теперь
+ * набор идёт в черновик, конфиг пишется один раз в конце — и тост один.
+ *
+ * Escape отбрасывает черновик. Мусор (пустая строка, буквы в числовом поле)
+ * не пишем: поле просто возвращается к сохранённому значению. Неизменённое
+ * значение тоже не пишем — щелчок в поле и обратно не должен слать тосты.
+ */
+function CommitInput({
+  value,
+  onCommit,
+  numbersOnly = false,
+  ...props
+}: {
+  /** Сохранённое значение — его поле показывает вне правки. */
+  value: string
+  /** Записать значение: зовётся по Enter или по уходу фокуса. */
+  onCommit: (text: string) => void
+  /** Числовое поле: пишем только строки из цифр. */
+  numbersOnly?: boolean
+} & Omit<React.ComponentProps<typeof Input>, 'value' | 'onChange' | 'onBlur' | 'onKeyDown'>) {
+  // draft === null — правки нет, поле показывает сохранённое значение.
+  const [draft, setDraft] = useState<string | null>(null)
+
+  const commit = () => {
+    if (draft === null) return
+    const text = draft.trim()
+    setDraft(null)
+    if (text === '' || text === value) return
+    if (numbersOnly && !/^\d+$/.test(text)) return
+    onCommit(text)
+  }
+
+  return (
+    <Input
+      {...props}
+      value={draft ?? value}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={commit}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault()
+          commit()
+          // Уводим фокус: правка закончилась, и повторный blur ниже — холостой.
+          event.currentTarget.blur()
+        } else if (event.key === 'Escape') {
+          event.preventDefault()
+          setDraft(null)
+        }
+      }}
+    />
   )
 }
 
@@ -1305,7 +1546,9 @@ function StrategyPicker({
           }
         }}
       >
-        <span className="truncate">{value || strategies[0]}</span>
+        <span className="min-w-0 truncate text-left" title={value || strategies[0]}>
+          {value || strategies[0]}
+        </span>
         <ChevronDown className={cn('h-3.5 w-3.5 shrink-0 opacity-60 transition-transform', open && 'rotate-180')} />
       </Button>
 
@@ -1336,7 +1579,9 @@ function StrategyPicker({
                 )}
               >
                 {current ? <Check className="h-3 w-3 shrink-0 text-primary" /> : <span className="w-3 shrink-0" />}
-                <span className="truncate">{name}</span>
+                <span className="min-w-0 truncate" title={name}>
+                  {name}
+                </span>
               </button>
             )
           })}

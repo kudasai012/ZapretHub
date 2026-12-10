@@ -47,9 +47,10 @@ export function defaultConfig(): AppConfig {
       minimizeToTray: true,
       sidebarCollapsed: false,
       checkUpdatesOnStart: true,
-      // По умолчанию обходы гаснут вместе с программой: «снять задачу» в
-      // диспетчере, падение, выход — winws.exe не остаётся висеть без хозяина.
-      stopComponentsOnQuit: true
+      // На главной видны оба компонента: скрытие — осознанный выбор человека.
+      homeShow: { zapret: true, tgws: true },
+      // Шапка по умолчанию компактная: выбор стратегий живёт в «Компонентах».
+      headerComponents: true
     },
     autostart: { enabled: false, startZapret: true, startTgws: true, delaySeconds: 0 },
     updates: { autoCheck: true, lastCheck: 0 },
@@ -111,7 +112,11 @@ function sanitizeGeneral(raw: unknown, fallback: GeneralSettings): GeneralSettin
     minimizeToTray: bool(r.minimizeToTray, fallback.minimizeToTray),
     sidebarCollapsed: bool(r.sidebarCollapsed, fallback.sidebarCollapsed),
     checkUpdatesOnStart: bool(r.checkUpdatesOnStart, fallback.checkUpdatesOnStart),
-    stopComponentsOnQuit: bool(r.stopComponentsOnQuit, fallback.stopComponentsOnQuit)
+    homeShow: {
+      zapret: bool(r.homeShow?.zapret, fallback.homeShow.zapret),
+      tgws: bool(r.homeShow?.tgws, fallback.homeShow.tgws)
+    },
+    headerComponents: bool(r.headerComponents, fallback.headerComponents)
   }
 }
 
@@ -233,6 +238,35 @@ function readJson(file: string): unknown {
   }
 }
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+/**
+ * Сливает заплатку с текущим значением, уходя вглубь по вложенным объектам.
+ *
+ * Поверхностного «секция = {...была, ...из заплатки}» мало: у general есть
+ * вложенный объект homeShow, и заплатка { homeShow: { tgws: false } } стирала
+ * homeShow.zapret целиком — второй тумблер «что показывать на главной»
+ * молча сбрасывался при щелчке по первому. Массивы (diagTargets, dcIp) не
+ * сливаем, а заменяем: список, который прислал интерфейс, — уже целиком новый.
+ */
+export function mergeConfigPatch(
+  base: Record<string, unknown>,
+  patch: Record<string, unknown>
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base }
+  for (const [key, value] of Object.entries(patch)) {
+    if (isPlainObject(out[key])) {
+      // Объект заменяется только объектом: мусор вместо секции — не команда
+      // «сбросить секцию в умолчания», а повод её не трогать.
+      if (isPlainObject(value)) out[key] = mergeConfigPatch(out[key] as Record<string, unknown>, value)
+    } else {
+      out[key] = value
+    }
+  }
+  return out
+}
+
 /**
  * Конфиг в памяти. Хранится одним объектом: и главный процесс, и IPC-слой
  * читают его напрямую, без повторного чтения с диска.
@@ -256,12 +290,9 @@ class ConfigStore {
 
   /** Глубоко примешивает заплатку и пересанитизирует результат. */
   patch(patch: Record<string, unknown>): AppConfig {
-    const merged: Record<string, unknown> = {}
-    for (const [section, value] of Object.entries(this.current)) {
-      merged[section] =
-        value && typeof value === 'object' ? { ...(value as Record<string, unknown>), ...((patch[section] as object) ?? {}) } : (patch[section] ?? value)
-    }
-    this.current = normalize(merged)
+    // Неизвестные секции заплатки не приживутся: normalize собирает конфиг
+    // только из известных ключей, поэтому мержим заплатку прямо в текущее.
+    this.current = normalize(mergeConfigPatch(this.current as unknown as Record<string, unknown>, patch ?? {}))
     this.save()
     return this.current
   }

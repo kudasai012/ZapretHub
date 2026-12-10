@@ -22,11 +22,14 @@ import {
   openWindowToShell,
   relaunchElevated,
   relaunchViaTask,
+  autostartDisabledExternally,
   autostartEnabled,
   setAutostart,
   startedAtLogin,
-  warmUpJobHelper
+  warmUpJobHelper,
+  killOrphanGuardians
 } from './win32'
+import { programUpdateRunning } from './updater'
 
 // Один экземпляр на машину: две копии Hub дрались бы за один и тот же
 // фильтр WinDivert, и вторая просто не запустилась бы.
@@ -175,9 +178,10 @@ function createWindow(showNow = false): void {
     mainWindow?.hide()
     void (async () => {
       try {
-        // Настройку «останавливать обходы при выходе» уважаем и здесь: кто
-        // просил оставить обход работать без программы, тот его и получит.
-        if (settings.stopComponentsOnQuit) await stopAllSafely()
+        // Выход гасит обходы всегда: программа закрыта — хозяина у winws
+        // нет, и висеть в системе без управления ему незачем. Оставить обход
+        // работающим можно, свернув окно в трей (настройка выше).
+        await stopAllSafely()
       } catch (error) {
         logger.write(`[hub] выход: остановка не удалась — ${String(error)}`)
       } finally {
@@ -201,7 +205,7 @@ function createWindow(showNow = false): void {
     quitting = true
     void (async () => {
       try {
-        if (configStore.get().general.stopComponentsOnQuit) await stopAllSafely()
+        await stopAllSafely()
       } catch (error) {
         logger.write(`[hub] выход при завершении работы Windows: ${String(error)}`)
       } finally {
@@ -393,8 +397,15 @@ function updateTrayMenu(): void {
     { type: 'separator' }
   ]
 
-  for (const component of [zapret, tgws]) {
-    if (!component) continue
+  // Строки только установленных компонентов: скачан один — в трее он один.
+  // Отсутствующему здесь нечего делать: ни статуса, ни пуска (как и кнопки
+  // в шапке окна). Подпись подписи меню обновляет себя сама: состав
+  // установленного входит в signatureOf, и меню пересобирается при смене.
+  const present = [zapret, tgws].filter(
+    (component): component is NonNullable<typeof component> => Boolean(component) && component.installed()
+  )
+
+  for (const component of present) {
     const running = component.isRunning()
     items.push({
       label: `${component.title} — ${running ? 'работает' : 'остановлен'}`,
@@ -405,20 +416,27 @@ function updateTrayMenu(): void {
   }
 
   const anyRunning = zapret?.isRunning() || tgws?.isRunning()
-  items.push(
-    { type: 'separator' },
-    {
-      label: anyRunning ? 'Остановить всё' : 'Запустить всё',
-      click: () => {
-        void (anyRunning ? stopAll() : startAll())
+  // «Запустить/остановить всё» есть, только когда есть что запускать.
+  if (present.length > 0) {
+    items.push(
+      { type: 'separator' },
+      {
+        label: anyRunning ? 'Остановить всё' : 'Запустить всё',
+        click: () => {
+          void (anyRunning ? stopAll() : startAll())
+        }
       }
-    },
+    )
+  }
+  items.push(
     { type: 'separator' },
     {
       label: 'Выход',
       click: () => {
         quitting = true
         void (async () => {
+          // Выход — он и есть выход: обходы гаснут вместе с программой.
+          // Работающий обход без программы — это свёрнутое окно, а не выход.
           await stopAllSafely()
           app.quit()
         })()
@@ -467,6 +485,10 @@ async function startAll(): Promise<void> {
 
 /** Переключение одного компонента: меню трея пересобирается само. */
 async function toggleOne(key: 'zapret' | 'tgws'): Promise<void> {
+  // Автозапуск и команда из трея делят этот путь: поднимать обход во время
+  // установки обновления нельзя — установщик прибьёт программу вместе с
+  // winws, и фильтр останется занятым.
+  if (programUpdateRunning()) return
   const component = key === 'zapret' ? zapret : tgws
   if (!component) return
   if (component.isRunning()) await component.stop()
@@ -496,6 +518,12 @@ async function stopAll(): Promise<void> {
   // Гасим оба компонента вместе, а не по очереди: выход не должен дожидаться,
   // пока догорит первый, чтобы приняться за второй.
   await Promise.all([zapret?.stop(), tgws?.stop()])
+  // Выход программы гасит обходы силой дозорных и закрытия окна: мгновенная
+  // смерть hub при живом winws попадает чиновнику службы драйвера посреди её
+  // остановки — служба застревает «запускается», и фильтр занят до
+  // перезагрузки. Та же болезнь, что у установщика обновлений: после stop()
+  // ждём, пока ядро отдаст фильтр, прежде чем умереть.
+  await zapret?.waitForFilterReleased?.()
   broadcastAll()
   updateTrayMenu()
 }
@@ -514,12 +542,27 @@ function windowOnScreen(): boolean {
  * только окно вернулось на экран, опрос снова частый, а свежее состояние
  * приходит сразу, не дожидаясь очередного прохода.
  */
+/** Как часто опрашивать состояние службы zapret: sc query — это подпроцесс. */
+const SERVICE_POLL_MIN_MS = 5000
+
 function watchComponents(): void {
   let last = ''
   let timer: NodeJS.Timeout | null = null
 
+  // Подпись — не только статус: почти всё, что человек может сделать мимо
+  // программы, статус не трогает. Подложили папку компонента — «установлен»
+  // обязан всплыть сам, без перезахода; убили winws через диспетчер задач,
+  // когда процесс был не наш (восстановленная служба) — слежения за ним нет,
+  // увидеть это может только опрос; переименовали winws.exe — «установлен»
+  // при этом не меняется, поэтому путь следим отдельно.
+  const signatureOf = (): string =>
+    [
+      zapret.status, zapret.statusReason, zapret.installed(), zapret.version() ?? '', zapret.winws,
+      tgws.status, tgws.statusReason, tgws.installed(), tgws.version() ?? ''
+    ].join('|')
+
   const tick = (): void => {
-    const signature = `${zapret.status}|${zapret.statusReason}|${tgws.status}|${tgws.statusReason}`
+    const signature = signatureOf()
     if (signature !== last) {
       last = signature
       // Пока окна нет, рассылать состояние некому: интерфейс всё равно
@@ -530,11 +573,35 @@ function watchComponents(): void {
     }
   }
 
+  // Службу zapret можно ставить и снимать из service.bat — окном по верху
+  // запущенной программы. Там спрашивать честно (sc query), но это подпроцесс
+  // и редкий случай, поэтому отдельные часы: не чаще раза в 5 секунд, без
+  // наложения друг на друга, и только когда подпись ничего не нашла.
+  let serviceBusy = false
+  let serviceLast = 0
+  const serviceTick = (): void => {
+    if (serviceBusy || Date.now() - serviceLast < SERVICE_POLL_MIN_MS) return
+    serviceBusy = true
+    serviceLast = Date.now()
+    void zapret.serviceState().then((state: string | null) => {
+      serviceBusy = false
+      const signature = signatureOf()
+      if (state === lastServiceState && signature === last) return
+      lastServiceState = state
+      last = signature
+      if (windowOnScreen()) broadcastAll()
+      updateTrayMenu()
+    })
+  }
+
+  let lastServiceState: string | null = null
+
   const schedule = (): void => {
     const period = pollPeriodMs(windowOnScreen())
     if (timer) clearTimeout(timer)
     timer = setTimeout(() => {
       tick()
+      serviceTick()
       schedule()
     }, period)
     timer.unref()
@@ -558,6 +625,30 @@ function refreshOnShow(window: BrowserWindow): void {
   })
 }
 
+/** Как часто сверяемся с диспетчером задач. Стенд ускоряет через env. */
+const AUTOSTART_WATCH_MS = Number(process.env.ZAPRET_HUB_AUTOSTART_WATCH_MS) || 3000
+
+/**
+ * Тумблер следом за диспетчером задач.
+ *
+ * Запись можно выключить прямо в диспетчере — в любой момент, и пока
+ * программа работает. Тогда она остаётся в Run с меткой «выключено», и
+ * тумблер обязан среагировать сразу: показывать «включено» там, где человек
+ * сам выключил, было враньём. Обратное (включили в диспетчере) не трогаем:
+ * висячая запись от прежней версии — не согласие человека.
+ *
+ * Саму запись не стираем: в диспетчере она обязана остаться как
+ * «Отключено», а не пропасть вовсе — иначе человек думает, что программа
+ * сама себя выдернула из автозагрузки. Стирает запись только деинсталлятор.
+ */
+async function syncAutostartToggle(): Promise<void> {
+  if (!configStore.get().autostart.enabled) return
+  if (!(await autostartDisabledExternally().catch(() => false))) return
+  configStore.get().autostart.enabled = false
+  configStore.save()
+  emit('config:changed', configStore.get())
+}
+
 async function bootstrap(): Promise<void> {
   ensureDirs()
   configStore.load()
@@ -566,6 +657,12 @@ async function bootstrap(): Promise<void> {
   // же секунды после запуска компонента, а компиляция занимает секунду-две.
   // За это время распакованная копия TgWsProxy успела бы пожить без задания.
   warmUpJobHelper()
+
+  // Дозорные прежней копии программы добивают её компоненты до 12 секунд
+  // после её гибели. Если программу запустили сразу снова, такой дозорный
+  // убивал бы уже наш, новый winws на самом старте (выглядит как «код выхода
+  // 3221225794»). Снимаем их до подъёма компонентов.
+  void Promise.all([killOrphanGuardians('zapret'), killOrphanGuardians('tgws')])
 
   zapret = new ZapretComponent()
   tgws = new TgWsComponent()
@@ -641,14 +738,25 @@ async function bootstrap(): Promise<void> {
   // запись в реестр ничему не мешает, а человеку важно увидеть окно.
   // Сверяем запись автозапуска при каждом старте, а не только при включении.
   // Включено — освежаем (путь к exe меняется при обновлении). Выключено, а
-  // запись есть — убираем: остаток от прежней версии иначе стартует программу
-  // при выключенном тумблере. Ровно это и видел человек: тумблер снят, а
-  // программа при входе появляется.
+  // запись живая — глушим меткой диспетчера: Windows её не стартует, а в
+  // списке автозагрузки она честно висит как «Отключено».
   void (async () => {
     const want = Boolean(autostart.enabled)
     const have = await autostartEnabled().catch(() => want)
+    // Запись можно выключить и прямо в диспетчере задач: она остаётся в Run,
+    // только с меткой «выключено». Тогда тумблер идёт следом за системой.
+    if (want && !have && (await autostartDisabledExternally().catch(() => false))) {
+      await syncAutostartToggle()
+      return
+    }
     if (want || have) await setAutostart(want, process.execPath).catch(() => {})
   })()
+
+  // И та же сверка на ходу: диспетчер задач открыт у человека когда угодно,
+  // а не только до нашего старта. Два reg query раз в три секунды — дёшево.
+  setInterval(() => {
+    void syncAutostartToggle()
+  }, AUTOSTART_WATCH_MS).unref()
 
   // Обходы поднимаются сами, если включён их автозапуск, — независимо от того,
   // запущена программа вместе с Windows или руками. Раньше эта задержка
@@ -752,18 +860,16 @@ app.on('window-all-closed', () => {
 /**
  * Выход.
  *
- * По умолчанию обходы гаснут вместе с программой: человек закрыл Zapret Hub —
+ * Обходы гаснут вместе с программой всегда: человек закрыл Zapret Hub —
  * значит, обход ему больше не нужен, а висящий winws.exe только мешает
- * (занятые файлы компонентов, обход без всякого управления). Кто хочет, чтобы
- * обход работал без программы, выключает это в настройках.
+ * (занятые файлы компонентов, обход без всякого управления). Оставить обход
+ * работающим можно единственным способом — свернуть окно в трей.
  *
  * Дозорный страхует и те случаи, когда до этого кода дело не доходит: снятая
  * задача в диспетчере, падение, обрыв питания.
  */
 app.on('before-quit', async (event) => {
   if (quitting) return
-  const config = configStore.get()
-  if (!config.general.stopComponentsOnQuit) return
   event.preventDefault()
   quitting = true
   // Тот же порядок, что и при закрытии окна: сначала убираем окно, потом

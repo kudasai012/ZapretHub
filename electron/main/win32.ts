@@ -140,6 +140,21 @@ const SC_STATE_WORDS: Record<string, ServiceState> = {
  *
  * Не узнали — спрашиваем Get-Service: он отвечает всегда, просто медленнее.
  */
+/**
+ * Честное состояние службы драйвера: SCM плюс реестр.
+ *
+ * sc query отвечает «не найдена» и тогда, когда служба просто помечена к
+ * удалению, а драйвер ещё жив в ядре. Для фильтра это решающая разница:
+ * «не найдена» — свободен, «помечена к удалению» — занят до перезагрузки.
+ * Поэтому драйверные службы спрашиваем через queryDriverService, а не голым
+ * queryService.
+ */
+export async function queryDriverService(name: string): Promise<ServiceState | 'DELETE_PENDING'> {
+  const state = await queryService(name)
+  if (state !== 'NOT_FOUND') return state
+  return (await serviceMarkedForDelete(name)) ? 'DELETE_PENDING' : 'NOT_FOUND'
+}
+
 export async function queryService(name: string): Promise<ServiceState> {
   if (!IS_WINDOWS) return 'NOT_FOUND'
   const sc = await run('sc', ['query', name], 10000)
@@ -375,7 +390,9 @@ export async function killForeignProcesses(image: string, ownPids: Set<number>):
 export const WINDIVERT_SERVICES = ['WinDivert', 'WinDivert14']
 
 /** Держит ли служба драйвера фильтр: остановленная и удалённая — не держит. */
-export function holdsFilter(state: ServiceState): boolean {
+export function holdsFilter(state: ServiceState | 'DELETE_PENDING'): boolean {
+  // DELETE_PENDING: запись закрыта для SCM, но драйвер ещё в ядре и держит
+  // фильтр до перезагрузки. «Не найдена» и «остановлена» — свободен.
   return state !== 'NOT_FOUND' && state !== 'STOPPED'
 }
 
@@ -451,11 +468,31 @@ async function deleteServiceRecord(name: string): Promise<boolean> {
   return (await queryService(name)) === 'NOT_FOUND'
 }
 
+/**
+ * Служба драйвера помечена к удалению, но сам драйвер ещё загружен в ядро.
+ *
+ * SCM такую службу уже не открывает: sc query отвечает «не найдена», и
+ * holdsFilter по честному состоянию говорит «свободен». Это ложь: фильтр
+ * держит загруженный драйвер, и следующий winws упирается в него. Раньше
+ * программа крутила «запускается» до бесконечности, и человек шёл
+ * перезагружать компьютер. Читаем реестр напрямую — DeleteFlag там виден
+ * даже тогда, когда SCM запись уже закрыл.
+ */
+export async function serviceMarkedForDelete(name: string): Promise<boolean> {
+  if (!IS_WINDOWS) return false
+  const safe = name.replace(/'/g, "''")
+  const ps =
+    `try { $r = Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\${safe}' ` +
+    `-Name DeleteFlag -ErrorAction Stop; [int]$r.DeleteFlag } catch { 0 }`
+  const result = await powershell(ps, 10000)
+  return /(^|\r|\n)\s*1\s*($|\r|\n)/.test(result.stdout)
+}
+
 /** Ждёт, пока ни одна служба драйвера не держит фильтр. */
-async function waitServiceFree(budgetMs: number): Promise<ServiceState> {
+async function waitServiceFree(budgetMs: number): Promise<ServiceState | 'DELETE_PENDING'> {
   const until = Date.now() + budgetMs
   for (;;) {
-    const states = await Promise.all(WINDIVERT_SERVICES.map((name) => queryService(name)))
+    const states = await Promise.all(WINDIVERT_SERVICES.map((name) => queryDriverService(name)))
     const state = states.find(holdsFilter) ?? 'NOT_FOUND'
     if (!holdsFilter(state) || Date.now() >= until) return state
     await new Promise((resolve) => setTimeout(resolve, 500))
@@ -485,7 +522,7 @@ async function waitServiceFree(budgetMs: number): Promise<ServiceState> {
 export async function releaseWinDivert(
   ownPids: Set<number> = new Set<number>(),
   options: { stopTimeoutMs?: number; settleMs?: number } = {}
-): Promise<{ freed: boolean; killed: number[]; state: ServiceState; steps: string[] }> {
+): Promise<{ freed: boolean; killed: number[]; state: ServiceState | 'DELETE_PENDING'; steps: string[] }> {
   const stopTimeout = options.stopTimeoutMs ?? 8000
   const settle = options.settleMs ?? 5000
   const steps: string[] = []
@@ -530,8 +567,16 @@ export async function releaseWinDivert(
   //    поднимается сам, при следующем открытии фильтра.
   if (holdsFilter(state)) {
     for (const name of WINDIVERT_SERVICES) {
-      if ((await queryService(name)) === 'NOT_FOUND') continue
-      steps.push(`служба ${name} застряла в состоянии ${state} — убираю запись`)
+      const honest = await queryDriverService(name)
+      if (honest === 'NOT_FOUND') continue
+      if (honest === 'DELETE_PENDING') {
+        // Запись уже помечена к удалению (это сделал service.bat, увидев
+        // «winws не запущен, а драйвер активен»). SCM её не открывает, и
+        // снимать нечего: драйвер отдаст фильтр только после перезагрузки.
+        steps.push(`служба ${name} помечена к удалению, но драйвер ещё в ядре — фильтр освободится после перезагрузки`)
+        continue
+      }
+      steps.push(`служба ${name} застряла в состоянии ${honest} — убираю запись`)
       const removed = await deleteServiceRecord(name)
       if (!removed) {
         steps.push(`запись ${name} не убралась — она помечена к удалению, тут поможет только перезагрузка`)
@@ -615,6 +660,24 @@ const RUN_VALUE = 'ZapretHub'
 /** Имя задачи планировщика, которая поднимает программу при входе. */
 const TASK_NAME = 'ZapretHub'
 
+/**
+ * Метка «включено/выключено» из диспетчера задач.
+ *
+ * Диспетчер не стирает запись из Run, когда человек жмёт «Отключить»: он
+ * пишет сюда REG_BINARY, и первый байт решает всё — чётный (02, 06)
+ * «включено», нечётный (03) «выключено». Кто смотрит только в Run, видит
+ * включённый автозапуск там, где человек его давно выключил, — ровно тот
+ * баг, из-за которого тумблер врал.
+ */
+const STARTUP_APPROVED_KEY =
+  'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run'
+
+/** REG_BINARY со включённой меткой: 02 и нули, двенадцать байт. */
+const STARTUP_ENABLED_BINARY = '020000000000000000000000'
+
+/** REG_BINARY с выключенной меткой: 03 и нули — «Отключено» в диспетчере. */
+const STARTUP_DISABLED_BINARY = '030000000000000000000000'
+
 /** Пишет или убирает запись автозапуска в реестре пользователя. */
 /**
  * Ключ, с которым Windows поднимает программу при входе в систему.
@@ -676,9 +739,19 @@ export async function setAutostart(
   const command = `"${exePath}"${args ? ` ${args}` : ''}`
   if (!enabled) {
     await run('schtasks', ['/delete', '/tn', TASK_NAME, '/f'])
-    await run('reg', ['delete', RUN_KEY, '/v', RUN_VALUE, '/f'])
-    // Проверяем фактом, а не кодами возврата: запись от прежней версии могла
-    // остаться — и тогда программа стартует при выключенном тумблере.
+    // Запись в Run не стираем: человек ждёт увидеть её в диспетчере задач как
+    // «Отключено», а не пропавшую вовсе. Метка «выключено» делает запись
+    // мёртвой для входа в Windows, но живой для списка автозагрузки.
+    // Стирает запись только деинсталлятор (installer.nsh).
+    const marker = await run('reg', ['query', RUN_KEY, '/v', RUN_VALUE])
+    if (marker.code === 0) {
+      await disarmStartupApproved()
+    } else {
+      // Записи нет — и метки быть не должно, иначе в диспетчере повиснет
+      // призрак без цели.
+      await run('reg', ['delete', STARTUP_APPROVED_KEY, '/v', RUN_VALUE, '/f'])
+    }
+    // Проверяем фактом, а не кодами возврата.
     return !(await autostartEnabled())
   }
   const task = await run(
@@ -696,6 +769,7 @@ export async function setAutostart(
       'reg',
       ['add', RUN_KEY, '/v', RUN_VALUE, '/t', 'REG_SZ', '/d', command, '/f']
     )
+    await armStartupApproved()
     return fallback.code === 0
   }
   // Запись в Run — сама программа, а не посредник: так её видно в
@@ -705,7 +779,34 @@ export async function setAutostart(
     'add', RUN_KEY, '/v', RUN_VALUE, '/t', 'REG_SZ',
     '/d', command, '/f'
   ])
+  await armStartupApproved()
   return marker.code === 0
+}
+
+/**
+ * Ставит метку «включено» в глазах диспетчера задач.
+ *
+ * Без этого ловушка: человек когда-то нажал «Отключить» в диспетчере, метка
+ * «выключено» осталась, и наша свежая запись в Run молча не работает —
+ * Windows смотрит на метку, а не на запись.
+ */
+async function armStartupApproved(): Promise<void> {
+  await run('reg', [
+    'add', STARTUP_APPROVED_KEY, '/v', RUN_VALUE, '/t', 'REG_BINARY',
+    '/d', STARTUP_ENABLED_BINARY, '/f'
+  ])
+}
+
+/**
+ * Метка «выключено» для диспетчера задач: запись в Run остаётся, но Windows
+ * её не стартует, а диспетчер показывает «Отключено». Ровно то же самое
+ * пишет сам диспетчер, когда человек жмёт «Отключить».
+ */
+async function disarmStartupApproved(): Promise<void> {
+  await run('reg', [
+    'add', STARTUP_APPROVED_KEY, '/v', RUN_VALUE, '/t', 'REG_BINARY',
+    '/d', STARTUP_DISABLED_BINARY, '/f'
+  ])
 }
 
 /**
@@ -721,13 +822,40 @@ export function relaunchViaTask(): boolean {
   return runSyncHidden('schtasks', ['/run', '/tn', TASK_NAME]) === 0
 }
 
+/** Что диспетчер задач записал про нашу запись: включена, выключена, метки нет. */
+export async function startupApprovedState(): Promise<'enabled' | 'disabled' | 'missing'> {
+  if (!IS_WINDOWS) return 'missing'
+  const out = await run('reg', ['query', STARTUP_APPROVED_KEY, '/v', RUN_VALUE])
+  if (out.code !== 0) return 'missing'
+  const hex = /REG_BINARY\s+([0-9a-f]+)/i.exec(out.stdout)?.[1]
+  if (!hex || hex.length < 2) return 'missing'
+  return parseInt(hex.slice(0, 2), 16) % 2 === 0 ? 'enabled' : 'disabled'
+}
+
+/**
+ * Человек выключил запись в диспетчере задач: запись в Run на месте, но
+ * метка говорит «выключено». Отличие от «записи просто нет» важно: стёртую
+ * запись при включённом тумблере честно пересоздать, а выключенную в
+ * диспетчере — пересоздавать нельзя, это против воли человека.
+ */
+export async function autostartDisabledExternally(): Promise<boolean> {
+  if (!IS_WINDOWS) return false
+  const marker = await run('reg', ['query', RUN_KEY, '/v', RUN_VALUE])
+  if (marker.code !== 0) return false
+  return (await startupApprovedState()) === 'disabled'
+}
+
 export async function autostartEnabled(): Promise<boolean> {
   if (!IS_WINDOWS) return false
   // Триггер — запись в Run: без неё задача сама не стартует. Задачу тоже
   // считаем: у установок эпохи 1.0.9 она была сама триггером, и до сверки
   // при старте автозапуск обязан читаться как включённый.
   const marker = await run('reg', ['query', RUN_KEY, '/v', RUN_VALUE])
-  if (marker.code === 0) return true
+  if (marker.code === 0) {
+    // Запись есть — но диспетчер задач мог её выключить, не стирая. Метка
+    // в StartupApproved решает: «выключено» там значит выключено.
+    return (await startupApprovedState()) !== 'disabled'
+  }
   const task = await run('schtasks', ['/query', '/tn', TASK_NAME])
   return task.code === 0
 }
@@ -950,6 +1078,15 @@ function psList(items: string[]): string {
   return `@(${items.map((item) => `'${item.replace(/'/g, "''")}'`).join(',')})`
 }
 
+/**
+ * Путь в одинарных кавычках PowerShell. Апостроф в имени пользователя
+ * («C:\\Users\\O'Brien\\…») без удвоения рвал весь скрипт: дозорный,
+ * помощник задания и помощник окна молча не запускались вовсе.
+ */
+function psQuote(text: string): string {
+  return `'${text.replace(/'/g, "''")}'`
+}
+
 // ------------------------------------------------------ задание Windows (job)
 
 /**
@@ -1116,8 +1253,8 @@ export function warmUpJobHelper(): void {
   if (ready) return
   const script = [
     "$ErrorActionPreference='SilentlyContinue'",
-    `if(-not (Test-Path -LiteralPath '${assembly}')){`,
-    `Add-Type -LiteralPath '${source}' -OutputAssembly '${assembly}'`,
+    `if(-not (Test-Path -LiteralPath ${psQuote(assembly)})){`,
+    `Add-Type -LiteralPath ${psQuote(source)} -OutputAssembly ${psQuote(assembly)}`,
     '}'
   ].join('\n')
   try {
@@ -1225,8 +1362,8 @@ export function openWindowToShell(
   const assembly = windowHelperAssemblyPath()
   const script = [
     "$ErrorActionPreference='SilentlyContinue'",
-    `$cs='${source}'`,
-    `$dll='${assembly}'`,
+    `$cs=${psQuote(source)}`,
+    `$dll=${psQuote(assembly)}`,
     `if(-not (Test-Path -LiteralPath $dll)){ Add-Type -LiteralPath $cs -OutputAssembly $dll }`,
     `if(Test-Path -LiteralPath $dll){ Add-Type -LiteralPath $dll -ErrorAction Stop }`,
     'else { Add-Type -LiteralPath $cs -ErrorAction Stop }',
@@ -1338,10 +1475,20 @@ export interface GuardianOptions {
   ports?: number[]
   /** Гасить компонент, когда программа исчезла. */
   killOnExit: boolean
+  /**
+   * Службы драйвера фильтра (WinDivert), которых дозорный дожидается после
+   * добития компонента.
+   *
+   * Программу прибили вслепую (диспетчер задач, taskkill) → дозорный добил
+   * winws силой. Ядро отпускает фильтр не мгновенно, и если winws умер
+   * посреди обмена, служба драйвера застревает в STOP_PENDING: следующий
+   * запуск программы вечно смотрит на «фильтр занят». Дождавшись остановки
+   * драйвера здесь, дозорный оставляет систему чистой даже после жёсткого
+   * снятия программы.
+   */
+  driverServices?: string[]
   /** Куда писать разбор полётов. */
   logPath?: string
-  /** Файл настроек: дозорный читает настройку в момент смерти программы. */
-  configPath?: string
 }
 
 /** Аргументы, с которыми запускаем PowerShell по файлу, а не по командной строке. */
@@ -1377,25 +1524,31 @@ export function guardianScript(options: GuardianOptions): string {
   const images = (options.images ?? []).filter(Boolean)
   const needles = (options.needles ?? []).filter(Boolean)
   const ports = (options.ports ?? []).filter((port) => Number.isFinite(port) && port > 0)
+  const driverServices = (options.driverServices ?? []).filter(Boolean)
   const log = options.logPath ?? ''
-  const cfg = options.configPath ?? ''
   const source = jobHelperSourcePath()
   const assembly = jobHelperAssemblyPath()
   const flag = releaseFlagPath(options.key)
 
   return [
     "$ErrorActionPreference='SilentlyContinue'",
-    `$log='${log}'`,
-    `$cfg='${cfg}'`,
-    `$cs='${source}'`,
-    `$dll='${assembly}'`,
-    `$flag='${flag}'`,
-    `$self='${process.execPath}'`,
+    `$log=${psQuote(log)}`,
+    `$cs=${psQuote(source)}`,
+    `$dll=${psQuote(assembly)}`,
+    `$flag=${psQuote(flag)}`,
+    `$self=${psQuote(process.execPath)}`,
+    // Момент гибели программы. Пока она жива — далёкое будущее, и фильтр по
+    // времени никого не отсекает. Как только программа исчезла — это рубеж:
+    // winws, поднятый ПОСЛЕ неё, принадлежит новой копии программы, и дозорный
+    // не смеет его трогать. Без этого умирающий дозорный добивал уже новый
+    // обход, если человек перезапустил программу сразу.
+    '$diedAt=[DateTime]::MaxValue',
     `$hub=${options.hubPid}`,
     `$victims=${psList(options.victims.map(String))}`,
     `$images=${psList(images)}`,
     `$needles=${psList(needles)}`,
     `$ports=${psList(ports.map(String))}`,
+    `$drvSvcs=${psList(driverServices)}`,
     `$wantKill=${options.killOnExit ? 1 : 0}`,
     // Запись в журнал. Перед первым запуском подчищаем разросшийся файл: он
     // копится от сессии к сессии и без этого распухает до мегабайт.
@@ -1438,19 +1591,14 @@ export function guardianScript(options: GuardianOptions): string {
     // наступает никогда: номер запущенного нами процесса известен всегда,
     // даже когда сам процесс давно убит, и добивание крутилось бы до конца
     // отведённого срока, вместо того чтобы закончить после первого прохода.
-    '  return ($all | Where-Object { $_ -gt 0 -and $_ -ne $hub -and $_ -ne $PID } | Sort-Object -Unique | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })',
+    '  return ($all | Where-Object { $_ -gt 0 -and $_ -ne $hub -and $_ -ne $PID } | Sort-Object -Unique | Where-Object { $pr=Get-Process -Id $_ -ErrorAction SilentlyContinue; $pr -and $pr.StartTime -le $diedAt })',
     '}',
-    // Гасим тем же набором способов, что и ищем: по номеру, по имени образа,
-    // по подстроке в пути и по порту. Распакованная копия называется не так,
-    // как файл, который мы запускали, поэтому одного имени мало.
+    // Гасим только через candidates(): там отрезано всё, что родилось после
+    // гибели программы. Прямое «taskkill /IM winws.exe» било бы по всей
+    // системе — включая свежий winws новой копии программы и чужие установки
+    // zapret вообще без нашей программы.
     'function killAll(){',
     '  foreach($p in (candidates)){ taskkill /PID $p /T /F | Out-Null }',
-    '  foreach($im in $images){',
-    '    taskkill /IM "$im.exe" /T /F | Out-Null',
-    '    Get-Process -Name $im -ErrorAction SilentlyContinue | Where-Object { $_.Path -ne $self } | ForEach-Object { taskkill /PID $_.Id /T /F | Out-Null }',
-    '  }',
-    '  foreach($nd in $needles){ Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "*$nd*" -and $_.Path -ne $self } | ForEach-Object { taskkill /PID $_.Id /T /F | Out-Null } }',
-    '  foreach($pt in $ports){ foreach($p in (pidsOnPort $pt)){ taskkill /PID $p /T /F | Out-Null } }',
     '}',
     // Задание. Сборку берём готовой (её скомпилировали при старте программы),
     // а нет — собираем сами прямо сейчас.
@@ -1474,7 +1622,7 @@ export function guardianScript(options: GuardianOptions): string {
     '$every=1000',
     '$pass=0',
     'while(1){',
-    '  if(-not (Get-Process -Id $hub -ErrorAction SilentlyContinue)){ break }',
+    '  if(-not (Get-Process -Id $hub -ErrorAction SilentlyContinue)){ $diedAt=Get-Date; break }',
     '  $now=[Environment]::TickCount',
     '  if($now - $lastAdopt -ge $every){',
     '    $t0=[Environment]::TickCount',
@@ -1493,17 +1641,11 @@ export function guardianScript(options: GuardianOptions): string {
     '  Start-Sleep -Milliseconds 300',
     '}',
     "glog 'программы нет'",
-    // Гасить или отпустить. Решаем по живьём прочитанным настройкам: человек
-    // мог переключить их после запуска компонента. Метка «отпущен» важнее
-    // настроек: её кладут при перезапуске программы, когда обход должен
-    // выжить при любом значении настройки.
+    // Гасить или отпустить. Раз программа исчезла — обходы гасим всегда:
+    // закрытая программа не оставляет winws без хозяина. Единственное
+    // исключение — метка «отпущен»: её кладут при перезапуске и обновлении
+    // программы, когда обход должен выжить.
     '$kill=$wantKill',
-    'try{',
-    '  if(Test-Path -LiteralPath $cfg){',
-    '    $j=Get-Content -LiteralPath $cfg -Raw | ConvertFrom-Json',
-    '    if($j.general.stopComponentsOnQuit -eq $false){ $kill=0 } else { $kill=1 }',
-    '  }',
-    '}catch{}',
     "if(Test-Path -LiteralPath $flag){ $kill=0; glog 'компонент отпущен' }",
     'if($kill -eq 1){',
     // Гасим несколькими проходами: процесс может умирать не сразу, а у
@@ -1517,6 +1659,30 @@ export function guardianScript(options: GuardianOptions): string {
     '    Start-Sleep -Milliseconds 600',
     '  }',
     "  glog ('добил сам, проходов: ' + $round)",
+    // Программу прибили вслепую (диспетчер задач, taskkill) → winws добит
+    // силой. Ядро отпускает фильтр не мгновенно, и служба драйвера может
+    // застрять в STOP_PENDING: следующий запуск вечно смотрел бы на «фильтр
+    // занят». Ждём остановки драйвера и подталкиваем её — так система
+    // остаётся чистой даже после жёсткого снятия программы. Только в ветке
+    // добития: отпущенный компонент живёт, и драйвер под ним не трогают.
+    ...(driverServices.length > 0
+      ? [
+          '  foreach($svc in $drvSvcs){',
+          '    $dl=[Environment]::TickCount+8000',
+          '    while([Environment]::TickCount -lt $dl){',
+          '      $st=(sc.exe query $svc | Out-String)',
+          // Службы нет вовсе или она уже стоит — фильтр свободен.
+          "      if($st -notmatch 'STATE' -or $st -match 'STOPPED'){ break }",
+          // RUNNING без живого winws и STOP_PENDING — подталкиваем остановкой.
+          "      if($st -match 'STOP_PENDING|RUNNING'){ sc.exe stop $svc | Out-Null }",
+          '      Start-Sleep -Milliseconds 400',
+          '    }',
+          '    $fin=(sc.exe query $svc | Out-String)',
+          "    if($fin -match 'STOP_PENDING'){ glog ('драйвер ' + $svc + ' не остановился за 8 с') }",
+          '  }',
+          "  glog 'драйвер фильтра отпущен'"
+        ]
+      : []),
     '}else{',
     "  if($job -ne 0){ [HubJob]::Release($job) | Out-Null; glog 'задание снято, компонент живёт' }",
     '}',

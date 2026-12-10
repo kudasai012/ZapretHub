@@ -18,14 +18,24 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle
+} from '@/components/ui/dialog'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { Mark, TargetDialog, type Translate } from '@/components/target-details'
 import { StatusDot } from '@/components/status-dot'
+import { TextareaWithFind } from '@/components/find-bar'
 import { cn, formatMs } from '@/lib/utils'
 import { scoreStrategy, targetOk } from '@shared/scoring'
-import { SEGMENT_CLASS, SLOW_ANSWER_MS, segmentsOf } from '@/lib/probe'
+import { SLOW_ANSWER_MS, segmentsOf } from '@/lib/probe'
 import { useAction, useDiagnostics, useT } from '@/hooks/use-hub'
 import { toast } from '@/hooks/use-toast'
 
@@ -87,11 +97,18 @@ export function DiagnosticsPage({
     void action(
       (async () => {
         await window.hub.zapret.setStrategy(name)
-        if (zapret?.status === 'running') {
-          const stopped = await window.hub.process.stop('zapret')
-          if (!stopped.ok) throw new Error(stopped.reason || 'stop failed')
-          const started = await window.hub.process.start('zapret')
-          if (!started.ok) throw new Error(started.reason || 'start failed')
+        // Перезапуск нужен при любом живом статусе: и «работает», и
+        // «запускается» — иначе поднимающийся winws останется со старой
+        // стратегией. Перезапуск одной командой: остановка дождётся
+        // свободного фильтра, и запуск пойдёт только после неё — иначе
+        // «фильтр занят прежней копией winws».
+        if (zapret && zapret.status !== 'stopped') {
+          const restarted = await window.hub.process.restart('zapret')
+          // «запуск остановлен» — это не поломка, а чужой «стоп» посреди
+          // перезапуска: человек сам всё выключил, ошибкой это не встречаем.
+          if (!restarted.ok && !/остановлен/.test(restarted.reason)) {
+            throw new Error(restarted.reason || 'restart failed')
+          }
         }
       })(),
       { success: t('diag.chosen', { name }) }
@@ -100,8 +117,21 @@ export function DiagnosticsPage({
   // Прогон идёт в главном процессе и переживает переходы между разделами:
   // состояние приходит событиями, а не живёт в памяти этой страницы. Ушёл с
   // раздела и вернулся — прогон на месте, и второй раз его не запустить.
-  const { results, busy, strategy: running, done, total, merge, generation } = run
+  const { results, busy, strategy: running, done, total, merge, generation, doneMark, offerGeneration, setOfferGeneration } = run
   const [targets, setTargets] = useState<string[]>([])
+  // Режим правки целей: включается кнопкой «Редактировать», а не сам по себе
+  // от тумблера в настройках. Тумблер только разрешает кнопку. Так поле нельзя
+  // испортить случайным щелчком: по умолчанию оно только для чтения.
+  const [editingTargets, setEditingTargets] = useState(false)
+  // Причина, по которой сохранение отказалось принять список: показываем
+  // прямо у поля, иначе тост съезжает за край, а поле уже заперлось.
+  const [targetsError, setTargetsError] = useState<string | null>(null)
+  const canEdit = config.zapret.editTargets
+  const isEditing = canEdit && editingTargets
+  // Проверка с главной идёт прямо сейчас: она подняла winws, и наши прогоны
+  // в это время померили бы чужую стратегию. Кнопки гасим, как гаснет и
+  // проверка на главной, пока идёт прогон здесь.
+  const [probeBusy, setProbeBusy] = useState(false)
   // выбранные для прогона стратегии: пустой набор = гоняем все
   const [selected, setSelected] = useState<string[]>([])
   // у каких стратегий раскрыт журнал проверки
@@ -113,6 +143,9 @@ export function DiagnosticsPage({
   // панель того же победителя была бы уже закрыта. Поэтому запоминаем
   // момент скрытия, а панель относится к результатам, которые старше.
   const [dismissedGeneration, setDismissedGeneration] = useState(-1)
+  // Диалог «применить лучшую стратегию?»: открыт ли сейчас. «По какому
+  // прогону уже спрашивали» живёт в хуке — переживает переходы по разделам.
+  const [offerOpen, setOfferOpen] = useState(false)
 
   useEffect(() => {
     let alive = true
@@ -121,6 +154,44 @@ export function DiagnosticsPage({
     })
     return () => {
       alive = false
+    }
+  }, [])
+
+  // Тумблер в настройках выключили посреди правки — правка закрывается сама,
+  // несохранённое отбрасываем: иначе поле осталось бы открытым без разрешения.
+  useEffect(() => {
+    if (!canEdit && editingTargets) {
+      setEditingTargets(false)
+      void window.hub.diagnostics.targets().then(setTargets)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canEdit])
+
+  // Проверка началась (здесь или с главной) — правка целей закрывается:
+  // менять мишени посреди замеров нельзя, иначе половина прогона меряла одни
+  // адреса, половина — другие, и итог врёт.
+  useEffect(() => {
+    if ((busy || probeBusy) && editingTargets) {
+      setTargetsError(null)
+      setEditingTargets(false)
+      void window.hub.diagnostics.targets().then(setTargets)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [busy, probeBusy])
+
+  useEffect(() => {
+    let alive = true
+    void window.hub.diagnostics.probeStatus().then((value) => {
+      if (alive) setProbeBusy(value.busy)
+    })
+    const onBusy = () => setProbeBusy(true)
+    const onDone = () => setProbeBusy(false)
+    window.addEventListener('probe:busy', onBusy)
+    window.addEventListener('probe:done', onDone)
+    return () => {
+      alive = false
+      window.removeEventListener('probe:busy', onBusy)
+      window.removeEventListener('probe:done', onDone)
     }
   }, [])
 
@@ -152,9 +223,8 @@ export function DiagnosticsPage({
       return
     }
     if (!value) return
-    if (value.winner && value.applied) {
-      toast({ title: t('diag.chosen', { name: value.winner }), variant: 'success' })
-    }
+    // Победителя прогон не применяет: о нём скажет диалог «применить лучшую?»,
+    // который всплывёт по событию конца прогона.
   }
 
   /** Переключает стратегию в наборе для прогона. */
@@ -190,13 +260,13 @@ export function DiagnosticsPage({
     return value.avgMs > 0 ? value.avgMs : Number.MAX_SAFE_INTEGER
   }
 
-  const canEdit = config.zapret.editTargets
-
   /* Правка выключена, а человек щёлкает в поле: молчать нельзя — непонятно,
      почему текст не меняется. Объясняем, где включить, и не чаще раза в
      несколько секунд, чтобы два события одного щелчка не дали два сообщения. */
   const lockedHintAt = useRef(0)
   const warnLocked = () => {
+    // Разрешение есть, но поле в режиме просмотра — это не «заперто», молчим:
+    // вход в правку — кнопка «Редактировать», она на экране.
     if (canEdit) return
     const now = Date.now()
     if (now - lockedHintAt.current < 6000) return
@@ -208,9 +278,30 @@ export function DiagnosticsPage({
     })
   }
 
-  if (!zapret) return null
-
+  // Победитель считается до раннего выхода по zapret: он нужен эффекту
+  // ниже, а хуки обязаны стоять выше любого условного возврата.
   const tested = Object.keys(results)
+  const best = tested
+    .map((name) => ({ name, ...scoreStrategy(results[name]) }))
+    .sort((a, b) => b.percent - a.percent || b.ok - a.ok)[0]
+  const bestMs = best ? averageMs(results[best.name]) : 0
+
+  /**
+   * Прогон закончился сам (не остановлен) и нашёл лучшую стратегию —
+   * спрашиваем, применить ли её. Само не применяется: смена стратегии
+   * перезапускает работающий обход, а такое — только с ведома человека.
+   * Спрашиваем один раз за прогон: «Позже» запоминается номером поколения.
+   */
+  useEffect(() => {
+    if (!doneMark.winner || doneMark.generation === 0) return
+    if (offerGeneration === doneMark.generation) return
+    if (!best || best.percent <= 0) return
+    if (zapret?.strategy === best.name) return
+    setOfferGeneration(doneMark.generation)
+    setOfferOpen(true)
+  }, [doneMark, offerGeneration, best, zapret])
+
+  if (!zapret) return null
 
   /**
    * Рейтинг стратегий: сначала те, что открыли больше сайтов, при равенстве —
@@ -229,15 +320,14 @@ export function DiagnosticsPage({
     return averageMs(left) - averageMs(right)
   })
 
-  const best = tested
-    .map((name) => ({ name, ...scoreStrategy(results[name]) }))
-    .sort((a, b) => b.percent - a.percent || b.ok - a.ok)[0]
-  const bestMs = best ? averageMs(results[best.name]) : 0
   // Панель относится к поколению результатов: скрыли её — следующий прогон
   // (даже с тем же победителем) покажет её снова.
   const bestDismissed = dismissedGeneration === generation && generation > 0
 
   return (
+    // Провайдер тултипов здесь, а не в общем корне: страницу рисуют и без
+    // него (стенды), а тултипы строк без провайдера не живут.
+    <TooltipProvider delayDuration={200}>
     <div className="space-y-6">
       <header className="space-y-1">
         <h1 className="text-2xl font-semibold tracking-tight">{t('diag.title')}</h1>
@@ -269,7 +359,7 @@ export function DiagnosticsPage({
           <CardContent className="flex flex-wrap items-center gap-4 p-5">
             <div className="min-w-0 flex-1">
               <p className="text-xs font-semibold text-muted-foreground">{t('diag.best_choice')}</p>
-              <p className="truncate text-lg font-semibold">{best.name}</p>
+              <p className="break-all text-lg font-semibold">{best.name}</p>
               <p className="text-sm text-muted-foreground">
                 {t('diag.best_toast', { name: best.name, percent: best.percent })}
               </p>
@@ -291,6 +381,41 @@ export function DiagnosticsPage({
         </Card>
       ) : null}
 
+      {/* Конец прогона: предложение применить лучшую стратегию. Диалог, а не
+          тост: тост мелькает и пропадает, а решение тут — с последствиями
+          (перезапуск обхода), пусть дождётся ответа. */}
+      {best ? (
+        <Dialog open={offerOpen} onOpenChange={setOfferOpen}>
+          <DialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>{t('diag.offer_title')}</DialogTitle>
+              <DialogDescription className="break-all">
+                {Number.isFinite(bestMs)
+                  ? t('diag.offer_body', {
+                      name: best.name,
+                      percent: best.percent,
+                      ms: formatMs(Math.round(bestMs))
+                    })
+                  : t('diag.offer_body_noms', { name: best.name, percent: best.percent })}
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setOfferOpen(false)}>
+                {t('diag.offer_later')}
+              </Button>
+              <Button
+                onClick={() => {
+                  setOfferOpen(false)
+                  chooseStrategy(best.name)
+                }}
+              >
+                {t('common.apply')}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      ) : null}
+
       <SystemCard t={t} />
 
       {/* Цели проверки */}
@@ -309,39 +434,86 @@ export function DiagnosticsPage({
 
           {/* Размер поля не меняется: ручка для протяжки только мешала —
               список длинный, и поле растягивали вместо того, чтобы прокрутить. */}
-          <textarea
+          <TextareaWithFind
+            t={t}
             value={targets.join('\n')}
             onChange={(event) => setTargets(event.target.value.split('\n'))}
             onFocus={warnLocked}
             onClick={warnLocked}
-            readOnly={!canEdit}
+            readOnly={!isEditing}
             spellCheck={false}
             aria-readonly={!canEdit}
             className={cn(
               'h-40 w-full resize-none overflow-y-auto rounded-md border border-input bg-background p-3 font-mono text-xs text-foreground shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
-              !canEdit && 'cursor-not-allowed bg-muted/30 text-muted-foreground'
+              !isEditing && 'cursor-not-allowed bg-muted/30 text-muted-foreground'
             )}
           />
 
           <p className="text-xs text-muted-foreground">
-            {canEdit ? t('diag.targets_unlock_hint') : t('diag.targets_locked')}
+            {isEditing ? t('diag.targets_unlock_hint') : t('diag.targets_locked')}
+            {targetsError && <p className="text-xs text-destructive">{targetsError}</p>}
           </p>
 
           <div className="flex flex-wrap gap-2">
-            {/* Кнопка есть только тогда, когда сохранение возможно: серая
-                кнопка, которая ничего не делает, только сбивала с толку. */}
-            {canEdit ? (
+            {canEdit && !isEditing ? (
+              // «Редактировать» — единственный вход в правку. Без неё поле
+              // только для чтения: случайный щелчок не портит цели.
               <Button
                 size="sm"
-                onClick={() =>
-                  void action(window.hub.diagnostics.saveTargets(targets), {
-                    success: t('diag.targets_saved'),
-                    hint: t('diag.targets_saved_hint')
-                  })
-                }
+                variant="outline"
+                disabled={busy || probeBusy}
+                title={busy || probeBusy ? t('diag.targets_busy') : undefined}
+                onClick={() => {
+                  setTargetsError(null)
+                  setEditingTargets(true)
+                }}
               >
-                {t('common.save')}
+                {t('diag.targets_edit')}
               </Button>
+            ) : null}
+            {isEditing ? (
+              <>
+                <Button
+                  size="sm"
+                  onClick={() =>
+                    void window.hub.diagnostics.saveTargets(targets).then((value) => {
+                      // ok:false — не сохранили: правка остаётся, причина видна
+                      // под полем и тостом; выходить из правки нельзя, иначе
+                      // черновик потеряется без объяснения.
+                      if (!value.ok) {
+                        setTargetsError(value.reason)
+                        toast({
+                          title: t('common.failed'),
+                          description: value.reason,
+                          variant: 'destructive'
+                        })
+                        return
+                      }
+                      setTargetsError(null)
+                      setTargets(value.targets)
+                      setEditingTargets(false)
+                      toast({
+                        title: t('diag.targets_saved'),
+                        description: t('diag.targets_saved_hint'),
+                        variant: 'success'
+                      })
+                    })
+                  }
+                >
+                  {t('common.save')}
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setTargetsError(null)
+                    setEditingTargets(false)
+                    void window.hub.diagnostics.targets().then(setTargets)
+                  }}
+                >
+                  {t('common.cancel')}
+                </Button>
+              </>
             ) : null}
             <Button
               variant="outline"
@@ -408,13 +580,20 @@ export function DiagnosticsPage({
             <Button
               variant="outline"
               size="sm"
-              onClick={() => void action(window.hub.diagnostics.stop(), { success: t('diag.stopped_run') })}
+              // Без тоста «прогон остановлен»: само нажатие и так на экране,
+              // а строки недопроверенных стратегий остаются «не проверено».
+              onClick={() => void window.hub.diagnostics.stop()}
             >
               <X className="h-3.5 w-3.5" />
               {t('diag.stop_run')}
             </Button>
           ) : null}
-          <Button size="sm" onClick={() => void testSelected()} disabled={busy || !zapret.installed}>
+          <Button
+            size="sm"
+            onClick={() => void testSelected()}
+            disabled={busy || probeBusy || !zapret.installed}
+            title={probeBusy ? t('home.probe_sweep_busy') : undefined}
+          >
             {running ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
@@ -468,6 +647,7 @@ export function DiagnosticsPage({
         </div>
       </section>
     </div>
+    </TooltipProvider>
   )
 }
 
@@ -553,9 +733,34 @@ const StrategyRow = memo(function StrategyRow({
         <StatusDot tone={running ? 'starting' : tested ? 'running' : 'stopped'} />
 
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-medium" title={name}>
-            {name}
-          </p>
+          {/* Длинное имя обрезается троеточием, полное — в мини-окне.
+              Мини-окно строго над текстом названия: w-fit сжимает строку до
+              текста, max-w-full не даёт выйти за панель — и наведение на
+              пустое место правее короткого имени окна не открывает. */}
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <p className="w-fit max-w-full truncate text-sm font-medium">{name}</p>
+            </TooltipTrigger>
+            <TooltipContent side="top" className="max-w-xs space-y-0.5">
+              <p className="break-all font-medium">{name}</p>
+              {tested ? (
+                <>
+                  <p>{t('diag.tip_summary', { ok, total, percent })}</p>
+                  <p>
+                    {t('diag.tip_marks', {
+                      httpOk: tested.filter((item) => item.httpOk === true).length,
+                      httpTotal: tested.filter((item) => item.httpOk !== null).length,
+                      pingOk: tested.filter((item) => item.pingOk === true).length,
+                      pingTotal: tested.filter((item) => item.pingOk !== null).length
+                    })}
+                  </p>
+                  {ms !== null ? <p>{t('diag.tip_ping', { ms: formatMs(ms) })}</p> : null}
+                </>
+              ) : (
+                <p>{t('diag.row_untested')}</p>
+              )}
+            </TooltipContent>
+          </Tooltip>
           <p className="truncate text-xs text-muted-foreground">
             {tested
               ? ms === null
@@ -571,21 +776,6 @@ const StrategyRow = memo(function StrategyRow({
           </Badge>
         ) : null}
 
-        {/* Полоска из отрезков: каждый отрезок — одна проверка, поэтому видно
-            не только «сколько», но и «где» стратегия подводит. */}
-        <div className="flex h-1.5 w-32 shrink-0 items-stretch gap-px" title={t('diag.row_bar', { slow: SLOW_ANSWER_MS })}>
-          {segments.length === 0 ? (
-            <span className="h-full flex-1 rounded-sm bg-muted" />
-          ) : (
-            segments.map((state, position) => (
-              <span
-                key={`${name}-${position}`}
-                className={cn('h-full flex-1 rounded-sm', SEGMENT_CLASS[state])}
-              />
-            ))
-          )}
-        </div>
-
         {current ? (
           <Badge variant="muted">{t('diag.chosen_short')}</Badge>
         ) : tested && !current ? (
@@ -598,6 +788,36 @@ const StrategyRow = memo(function StrategyRow({
             <Check className="h-3.5 w-3.5" />
             {t('diag.choose')}
           </Button>
+        ) : null}
+
+        {/* Точки по целям проверки — единственная сводка в строке (дубль
+            полоской рядом путал и съедал место, уводя кнопки на вторую
+            строку). Зелёная — цель ответила, жёлтая — медленно, красная —
+            нет. Клик раскрывает журнал, как и кнопка справа. */}
+        {segments.length > 0 ? (
+          <button
+            type="button"
+            onClick={() => onToggleDetails(name)}
+            aria-label={detailsOpen ? t('diag.collapse_hint') : t('diag.expand_hint')}
+            title={t('diag.row_bar', { slow: SLOW_ANSWER_MS })}
+            className="flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded px-1 transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            {segments.map((state, position) => (
+              <span
+                key={`dot-${name}-${position}`}
+                className={cn(
+                  'h-2 w-2 rounded-full',
+                  state === 'fast'
+                    ? 'bg-success'
+                    : state === 'slow'
+                      ? 'bg-warning'
+                      : state === 'fail'
+                        ? 'bg-destructive'
+                        : 'bg-muted'
+                )}
+              />
+            ))}
+          </button>
         ) : null}
 
         <Button

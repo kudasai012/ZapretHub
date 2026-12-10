@@ -236,6 +236,20 @@ export function useDiagnostics() {
   const [strategy, setStrategy] = useState<string | null>(null)
   const [done, setDone] = useState(0)
   const [total, setTotal] = useState(0)
+  // Отметка «прогон закончился сам, его не остановили»: по ней страница
+  // спрашивает, применить ли лучшую стратегию. Остановленный прогон приходит
+  // с winner=null и диалога не вызывает — человек сам прервал, не до вопросов.
+  const [doneMark, setDoneMark] = useState<{ winner: string | null; generation: number }>({
+    winner: null,
+    generation: 0
+  })
+  // По какому поколению уже спросили «применить лучшую?». Живёт здесь, а не
+  // на странице: переход между разделами размонтирует страницу, и ответ
+  // «Позже» не должен забываться от одного такого перехода.
+  const [offerGeneration, setOfferGeneration] = useState(-1)
+  // Зеркало поколения: обработчик «прогон кончился» видит номер, не дожидаясь
+  // следующего рендера.
+  const generationRef = useRef(0)
 
   useEffect(() => {
     let alive = true
@@ -250,7 +264,8 @@ export function useDiagnostics() {
       // Новые результаты — новое поколение: панель лучшей, которую человек
       // закрыл крестиком, относится к прошлому прогону, а не к этому.
       setResults((prev) => ({ ...prev, [payload.strategy]: payload.results }))
-      setGeneration((value) => value + 1)
+      generationRef.current += 1
+      setGeneration(generationRef.current)
     })
     const offTick = window.hub.on('diagnostics:progress', (payload) => {
       setBusy(true)
@@ -264,6 +279,7 @@ export function useDiagnostics() {
       setStrategy(null)
       setDone(0)
       setTotal(0)
+      setDoneMark({ winner: payload.winner, generation: generationRef.current })
     })
     return () => {
       alive = false
@@ -278,7 +294,7 @@ export function useDiagnostics() {
     setResults((prev) => ({ ...prev, [name]: value }))
   }, [])
 
-  return { results, busy, strategy, done, total, merge, generation }
+  return { results, busy, strategy, done, total, merge, generation, doneMark, offerGeneration, setOfferGeneration }
 }
 
 /**

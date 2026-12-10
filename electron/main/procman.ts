@@ -31,8 +31,7 @@
  */
 import { ChildProcess } from 'node:child_process'
 import type { ProcessStatus } from '@shared/contract'
-import { CONFIG_FILE, LOGS_DIR } from './paths'
-import { configStore } from './config'
+import { LOGS_DIR } from './paths'
 import {
   killForeignProcesses,
   killTree,
@@ -94,7 +93,26 @@ export interface ManagedOptions {
    * Последний довод: порт всегда один, и второй программы на нём не бывает.
    */
   killPort?: number
+  /**
+   * Службы драйвера фильтра (у zapret — WinDivert), которых дозорный
+   * дожидается после добития компонента.
+   *
+   * Программу могут снять вслепую (диспетчер задач, taskkill) — тогда
+   * дозорный добивает winws силой, а ядро отпускает фильтр не мгновенно.
+   * Застрявшая в STOP_PENDING служба драйвера — это вечное «запускается»
+   * у следующей копии программы, поэтому дозорный ждёт её остановки сам.
+   */
+  driverServices?: string[]
 
+}
+
+/** Известные коды выхода Windows — человеческими словами. */
+const EXIT_CODE_HINTS: Record<number, string> = {
+  // 0xC0000142: процесс не прошёл инициализацию — обычно его убрали на самом
+  // старте (добивание прежней копии, антивирус).
+  3221225794: 'процесс остановлен на самом старте — попробуйте ещё раз',
+  // 0xC0000409: внутренний стоп-код безопасности Windows.
+  3221226505: 'процесс аварийно остановлен системой безопасности'
 }
 
 export class ManagedProcess {
@@ -251,9 +269,9 @@ export class ManagedProcess {
       images: image ? [image] : [],
       needles: this.options.killNeedle ? [this.options.killNeedle] : [],
       ports: this.options.killPort ? [this.options.killPort] : [],
-      killOnExit: configStore.get().general.stopComponentsOnQuit,
-      logPath: componentLogPath('guardian.log'),
-      configPath: CONFIG_FILE
+      driverServices: this.options.driverServices ?? [],
+      killOnExit: true,
+      logPath: componentLogPath('guardian.log')
     })
     this.emit(
       this.guardian
@@ -337,6 +355,9 @@ export class ManagedProcess {
     if (parsed) return parsed
     const last = this.tail.filter((line) => line.trim() !== '').slice(-1)[0]?.trim() ?? ''
     const exit = `код выхода ${code ?? '—'}`
+    // Известные коды Windows переводим: «3221225794» никому ни о чём не
+    // говорит, а «остановлен на самом старте» — говорит.
+    if (code !== null && EXIT_CODE_HINTS[code]) return `${exit} — ${EXIT_CODE_HINTS[code]}`
     if (!last) return exit
     const short = last.length > 160 ? `${last.slice(0, 157)}…` : last
     return `${exit}: ${short}`

@@ -56,6 +56,15 @@ export function HomePage({
 
   const zapret = home?.zapret ?? null
   const tgws = home?.tgws ?? null
+  // Панели рисуются только для установленных компонентов: ничего не скачано —
+  // не показываем ни одной, скачан один — показываем ровно его. А из
+  // установленных человек может скрыть панель в Настройках: на запуск
+  // мастер-кнопкой это не влияет, она всегда поднимает оба.
+  const installed = {
+    zapret: (home?.zapretState.installed ?? false) && config.general.homeShow.zapret,
+    tgws: (home?.tgwsState.installed ?? false) && config.general.homeShow.tgws
+  }
+  const installedTotal = (installed.zapret ? 1 : 0) + (installed.tgws ? 1 : 0)
   const active = (zapret?.status === 'running' ? 1 : 0) + (tgws?.status === 'running' ? 1 : 0)
   const verdict = verdictOf(t, [zapret, tgws])
   const busy = busyAll || pending !== null || isTransitioning([zapret, tgws])
@@ -243,10 +252,14 @@ export function HomePage({
         </div>
       </Card>
 
-      {/* Компоненты */}
+      {/* Компоненты: только те, что реально установлены. Пустых панелей
+          «не установлено» на главной нет — скачать предложит диалог при
+          запуске и страница «Компоненты». */}
+      {installedTotal > 0 ? (
       <section className="space-y-3">
         <h2 className="text-xs font-semibold text-muted-foreground">{t('home.bypasses')}</h2>
         <div className="grid gap-4 md:grid-cols-2">
+          {installed.zapret ? (
           <BypassCard
             config={config}
             snapshot={zapret}
@@ -257,6 +270,8 @@ export function HomePage({
             onNavigate={onNavigate}
             onCrash={setCrashNotice}
           />
+          ) : null}
+          {installed.tgws ? (
           <BypassCard
             config={config}
             snapshot={tgws}
@@ -267,8 +282,10 @@ export function HomePage({
             onNavigate={onNavigate}
             onCrash={setCrashNotice}
           />
+          ) : null}
         </div>
       </section>
+      ) : null}
 
       {/* Быстрые действия */}
       <section className="space-y-3">
@@ -437,7 +454,7 @@ function BypassCard({
               выпадающий список. Имя файла, как в пакете zapret. */}
           {isZapret && zapret?.strategy ? (
             <span
-              className="truncate font-mono text-[11px] text-muted-foreground"
+              className="min-w-0 truncate font-mono text-[11px] text-muted-foreground"
               title={`${t('home.badge_strategy')}: ${zapret.strategy}`}
             >
               {zapret.strategy}

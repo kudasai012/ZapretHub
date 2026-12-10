@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { clsx, type ClassValue } from 'clsx'
 import { twMerge } from 'tailwind-merge'
 
@@ -11,6 +11,21 @@ export function cn(...inputs: ClassValue[]): string {
 export function formatMs(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms)) return '—'
   return `${Math.round(ms)} мс`
+}
+
+/**
+ * Последнее ненулевое значение.
+ *
+ * Окна Radix закрываются с анимацией: состояние уже null, а само окно ещё
+ * ~200 мс висит на экране и гаснет. Если содержимое читает состояние
+ * напрямую, текст пропадает раньше самого окна — сначала исчезает заголовок
+ * «Что сделать с …?», и только потом догорает остальное. Поэтому содержимое
+ * окна рисуем по последнему показанному значению, а не по живому.
+ */
+export function useLastShown<T>(value: T | null): T | null {
+  const last = useRef<T | null>(null)
+  if (value !== null) last.current = value
+  return value ?? last.current
 }
 
 /**

@@ -18,7 +18,7 @@ import type {
   UpdateInfo,
   UpdateProgress
 } from '@shared/contract'
-import { BACKUPS_DIR } from './paths'
+import { BACKUPS_DIR, BASE_DIR, COMPONENTS_DIR } from './paths'
 import { configStore, dueForCheck, tmpDir } from './config'
 import { emit } from './ipc'
 import { logger } from './logger'
@@ -68,21 +68,51 @@ export function compareVersions(a: string, b: string): number {
   return 0
 }
 
+/**
+ * Ответ `curl -i`: последний блок заголовков и тело.
+ *
+ * С -L редиректов бывает несколько, и каждый даёт свой блок — поэтому берём
+ * именно последний: статус и ETag нужны финального ответа, а не посредника.
+ */
+export function splitHttp(raw: string): { status: number; etag: string | null; body: string } {
+  const blocks = raw.split('\r\n\r\n')
+  const body = blocks.pop() ?? ''
+  const headers = blocks[blocks.length - 1] ?? ''
+  const status = Number(/^HTTP\/[\d.]+\s+(\d+)/m.exec(headers)?.[1] ?? 0)
+  const etag = /^etag:[ \t]*(\S+)/im.exec(headers)?.[1] ?? null
+  return { status, etag, body }
+}
+
+/**
+ * Кэш условных запросов: адрес → метка ETag и последнее тело.
+ *
+ * Повторные опросы (старт программы, кнопка «Проверить») без условных
+ * запросов ели бы анонимный лимит GitHub — 60 запросов в час. С
+ * If-None-Match ответ «304 — ничего не изменилось» лимит не тратит вовсе,
+ * поэтому повторы бесплатны.
+ */
+const responseCache = new Map<string, { etag: string; body: string }>()
+
 /** Запрос к GitHub API. */
 async function github<T>(endpoint: string): Promise<T> {
   const url = `${GITHUB_API}${endpoint}`
+  const cached = responseCache.get(url)
   const args = [
-    '-s', '-L', '-f', '-m', '25',
+    '-s', '-L', '-f', '-m', '25', '-i',
     '-H', 'Accept: application/vnd.github+json',
-    '-H', 'User-Agent: ZapretHub',
-    url
+    '-H', 'User-Agent: ZapretHub'
   ]
+  if (cached) args.push('-H', `If-None-Match: ${cached.etag}`)
+  args.push(url)
 
   const { execFile } = require('node:child_process') as typeof import('node:child_process')
   const { promisify } = require('node:util') as typeof import('node:util')
   const run = promisify(execFile)
   const { stdout } = await run('curl.exe', args, { windowsHide: true, maxBuffer: 16 * 1024 * 1024 })
-  return JSON.parse(stdout) as T
+  const answer = splitHttp(stdout)
+  if (answer.status === 304 && cached) return JSON.parse(cached.body) as T
+  if (answer.etag) responseCache.set(url, { etag: answer.etag, body: answer.body })
+  return JSON.parse(answer.body) as T
 }
 
 /** Файлы релиза — пустой список, если их нет. */
@@ -90,33 +120,53 @@ function assets(release: GitHubRelease | null): GitHubAsset[] {
   return release && Array.isArray(release.assets) ? release.assets : []
 }
 
-async function latestRelease(repo: string): Promise<GitHubRelease | null> {
+/**
+ * Последний релиз репозитория. Ответ — не просто «релиз или null»: null не
+ * различал «GitHub молчит» и «GitHub ответил, но релиза нет», а это разные
+ * истории для человека — первая лечится сетью или прокси, вторая — нет.
+ */
+async function latestReleaseInfo(repo: string): Promise<{ release: GitHubRelease | null; failure: 'network' | 'empty' | null }> {
   try {
     const release = await github<GitHubRelease>(`/repos/${repo}/releases/latest`)
     // без tag_name и без файлов это не релиз, а ответ об ошибке — например,
     // 404, если репозиторий переехал. Раньше такой ответ доходил до
     // release.assets.find(...) и ронял обновление с «Cannot read properties
     // of undefined».
-    if (!release?.tag_name || !Array.isArray(release.assets)) return null
-    return release
+    if (!release?.tag_name || !Array.isArray(release.assets)) return { release: null, failure: 'empty' }
+    return { release, failure: null }
   } catch (error) {
     logger.write(`[updater] не удалось получить релиз ${repo}: ${String(error)}`)
-    return null
+    return { release: null, failure: 'network' }
   }
 }
 
-/** Релиз по точному тегу: нужен, когда человек выбрал версию сам. */
+/** Последний релиз, без подробностей о промахе: старые звонки про него молчат. */
+async function latestRelease(repo: string): Promise<GitHubRelease | null> {
+  return (await latestReleaseInfo(repo)).release
+}
+
+/**
+ * Релиз по точному тегу: нужен, когда человек выбрал версию сам.
+ *
+ * Тег в репозитории может писаться с «v» и без (tg-ws-proxy — «v1.12.0»,
+ * zapret — «2.0.0»), а в списке версий программа показывает номер без «v».
+ * Поэтому промах по одному написанию — не приговор: пробуем второе, иначе
+ * установка выбранной версии падала с «релиз не найден» при живом релизе.
+ */
 async function releaseByTag(repo: string, tag: string): Promise<GitHubRelease | null> {
-  try {
-    const release = await github<GitHubRelease>(
-      `/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`
-    )
-    if (!release?.tag_name || !Array.isArray(release.assets)) return null
-    return release
-  } catch (error) {
-    logger.write(`[updater] не удалось получить релиз ${repo}@${tag}: ${String(error)}`)
-    return null
+  const variants = /^v/i.test(tag) ? [tag, tag.replace(/^v/i, '')] : [tag, `v${tag}`]
+  for (const candidate of variants) {
+    try {
+      const release = await github<GitHubRelease>(
+        `/repos/${repo}/releases/tags/${encodeURIComponent(candidate)}`
+      )
+      if (!release?.tag_name || !Array.isArray(release.assets)) continue
+      return release
+    } catch (error) {
+      logger.write(`[updater] не удалось получить релиз ${repo}@${candidate}: ${String(error)}`)
+    }
   }
+  return null
 }
 
 /**
@@ -133,7 +183,7 @@ export async function listComponentVersions(key: ComponentKey, page = 1): Promis
     return releases
       .filter((release) => release?.tag_name && Array.isArray(release.assets) && release.assets.length > 0)
       .map((release) => ({
-        tag: release.tag_name.replace(/^v/, ''),
+        tag: release.tag_name.replace(/^v/i, ''),
         publishedAt: typeof release.published_at === 'string' ? release.published_at : ''
       }))
   } catch (error) {
@@ -146,19 +196,60 @@ export async function listComponentVersions(key: ComponentKey, page = 1): Promis
  * Точный поиск версии по тегу: человек вводит «2.0.0» или «v2.0.0», а релиз
  * может называться и так, и так — пробуем оба написания.
  */
+/**
+ * Запрос к версии человеческими словами: «v1.4.», « 1.4 », «1.4.1» — это всё
+ * одно и то же. Хвостовая точка («1.4.») не делает запрос другим: человек
+ * поставил её машинально, а точный тег «1.4.» не существует никогда.
+ */
+export function normalizeVersionQuery(query: string): string {
+  return query.trim().replace(/^v/i, '').replace(/[.\s]+$/, '')
+}
+
 export async function findComponentVersion(key: ComponentKey, tag: string): Promise<ComponentRelease | null> {
-  const wanted = tag.trim().replace(/^v/, '')
+  const wanted = normalizeVersionQuery(tag)
   if (!wanted) return null
-  for (const candidate of [wanted, `v${wanted}`]) {
-    const release = await releaseByTag(REPOS[key], candidate)
-    if (release && Array.isArray(release.assets) && release.assets.length > 0) {
-      return {
-        tag: release.tag_name.replace(/^v/, ''),
-        publishedAt: typeof release.published_at === 'string' ? release.published_at : ''
-      }
+  // Оба написания («1.12.0» и «v1.12.0») пробует сам releaseByTag.
+  const release = await releaseByTag(REPOS[key], wanted)
+  if (release && Array.isArray(release.assets) && release.assets.length > 0) {
+    return {
+      tag: release.tag_name.replace(/^v/i, ''),
+      publishedAt: typeof release.published_at === 'string' ? release.published_at : ''
     }
   }
   return null
+}
+
+/**
+ * Поиск версий по началу номера: «1.4» находит 1.4.0, 1.4.1, 1.4.7…
+ *
+ * Точный тег ищется одним запросом (findComponentVersion), а вот «похожие»
+ * так не найти: GitHub умеет отдавать релиз либо по точному тегу, либо
+ * страницами. Поэтому листаем страницы (не больше трёх — это 300 свежих
+ * релизов, дальше у старых номеров всё равно нечего искать по началу «1.»)
+ * и собираем все подходящие. Релизы без файлов пропускаем — ставить нечего.
+ */
+export async function searchComponentVersions(key: ComponentKey, query: string): Promise<ComponentRelease[]> {
+  const wanted = normalizeVersionQuery(query)
+  if (!wanted) return []
+  // Точное совпадение — дёшево: один запрос вместо листания страниц.
+  const exact = await findComponentVersion(key, wanted)
+  if (exact) return [exact]
+
+  const matches: ComponentRelease[] = []
+  const seen = new Set<string>()
+  for (let page = 1; page <= 3; page += 1) {
+    const releases = await listComponentVersions(key, page)
+    if (releases.length === 0) break
+    for (const release of releases) {
+      if (seen.has(release.tag)) continue
+      if (release.tag === wanted || release.tag.startsWith(`${wanted}.`)) {
+        seen.add(release.tag)
+        matches.push(release)
+      }
+    }
+    if (releases.length < 20) break
+  }
+  return matches
 }
 
 /**
@@ -169,6 +260,12 @@ export async function findComponentVersion(key: ComponentKey, tag: string): Prom
  * пуста, пока проверка не пройдёт заново.
  */
 const lastSeen: Record<ComponentKey, string> = { zapret: '', tgws: '' }
+
+/**
+ * Почему свежую версию не узнали: GitHub молчит (network) или ответил, но
+ * релиза с файлами там нет (empty). Сбрасывается, едва ответ пришёл.
+ */
+const lastFailure: Record<ComponentKey, 'network' | 'empty' | null> = { zapret: null, tgws: null }
 
 /**
  * Что известно о версиях компонентов прямо сейчас.
@@ -186,12 +283,18 @@ export function componentVersions(
   }
   return (['zapret', 'tgws'] as ComponentKey[]).map((key) => {
     const latest = lastSeen[key]
+    // Нет свежей версии и причины промаха — значит, в этой работе программы
+    // GitHub ещё не спрашивали вовсе. Называть это «сеть мертва» — враньё.
+    // Пустую строку не отдаём: JSON и межпроцессный мост выкидывают undefined,
+    // и интерфейс снова не отличит «не спрашивали» от «сеть мертва».
+    const unknownReason = latest === '' ? lastFailure[key] ?? 'none' : null
     const installed = current[key]
     return {
       key,
       current: installed,
       latest,
       known: latest !== '',
+      unknownReason,
       hasUpdate: latest !== '' && installed !== '' && compareVersions(latest, installed) > 0
     }
   })
@@ -216,7 +319,9 @@ export async function checkComponents(
   }
 
   for (const key of ['zapret', 'tgws'] as ComponentKey[]) {
-    const release = await latestRelease(REPOS[key])
+    const answer = await latestReleaseInfo(REPOS[key])
+    lastFailure[key] = answer.failure
+    const release = answer.release
     if (!release?.tag_name) continue
     const latest = release.tag_name.replace(/^v/, '')
     // запоминаем и равную версию: иначе «проверили — всё свежее» не отличить
@@ -324,18 +429,38 @@ function backup(dir: string): void {
  * пользователя на место — обновление не должно задевать то, что человек
  * дописал руками.
  */
+/**
+ * Одна операция на компонент в один момент.
+ *
+ * Обновление, установка выбранной версии и удаление раньше бежали безо всякой
+ * очереди: «Удалить», нажатое посреди скачивания обновления, стирало папку,
+ * а докачавшийся архив создавал её заново — человек видел «удалено», а
+ * компонент воскресал. Теперь операции на один компонент выстраиваются в
+ * очередь: следующая дождётся конца предыдущей, даже если та упала.
+ */
+const componentOps = new Map<ComponentKey, Promise<unknown>>()
+
+function serializeComponentOp<T>(key: ComponentKey, op: () => Promise<T>): Promise<T> {
+  const prev = componentOps.get(key) ?? Promise.resolve()
+  const next = prev.catch(() => {}).then(op)
+  componentOps.set(key, next)
+  return next
+}
+
 export async function applyComponentUpdate(
   key: ComponentKey,
   zapret: ZapretComponent,
   tgws: TgWsComponent
 ): Promise<{ ok: boolean; message: string }> {
-  report(key, 0, 'download', 'ищу релиз')
+  return serializeComponentOp(key, async () => {
+    report(key, 0, 'download', 'ищу релиз')
   const release = await latestRelease(REPOS[key])
-  if (!release) {
-    report(key, 0, 'error', 'не удалось получить список файлов релиза')
-    return { ok: false, message: 'не удалось получить список файлов релиза' }
-  }
-  return installComponentRelease(key, release, zapret, tgws)
+    if (!release) {
+      report(key, 0, 'error', 'не удалось получить список файлов релиза')
+      return { ok: false, message: 'не удалось получить список файлов релиза' }
+    }
+    return installComponentRelease(key, release, zapret, tgws)
+  })
 }
 
 /**
@@ -349,13 +474,69 @@ export async function installComponentVersion(
   zapret: ZapretComponent,
   tgws: TgWsComponent
 ): Promise<{ ok: boolean; message: string }> {
-  report(key, 0, 'download', `ищу релиз ${tag}`)
-  const release = await releaseByTag(REPOS[key], tag)
-  if (!release) {
-    report(key, 0, 'error', `релиз ${tag} не найден`)
-    return { ok: false, message: `релиз ${tag} не найден` }
-  }
-  return installComponentRelease(key, release, zapret, tgws)
+  return serializeComponentOp(key, async () => {
+    report(key, 0, 'download', `ищу релиз ${tag}`)
+    const release = await releaseByTag(REPOS[key], tag)
+    if (!release) {
+      report(key, 0, 'error', `релиз ${tag} не найден`)
+      return { ok: false, message: `релиз ${tag} не найден` }
+    }
+    return installComponentRelease(key, release, zapret, tgws)
+  })
+}
+
+/**
+ * Удаляет компонент с диска: работающий гасится, папка стирается целиком.
+ *
+ * Папку берём у компонента (resolveComponentDir): пакет мог лежать в папке
+ * с нестандартным именем, и удалять надо именно её, а не каноническую рядом.
+ * Соседние папки («…-1.9.3 рядом с …-1.9.5») не трогаем — они программе не
+ * принадлежат.
+ */
+export async function removeComponent(
+  key: ComponentKey,
+  zapret: ZapretComponent,
+  tgws: TgWsComponent
+): Promise<{ ok: boolean; message: string }> {
+  return serializeComponentOp(key, async () => {
+    const component = key === 'zapret' ? zapret : tgws
+    try {
+      if (component.isRunning()) {
+        const stopped = await component.stop()
+        if (!stopped.ok) return { ok: false, message: 'не удалось остановить компонент' }
+      }
+      // Службу пакета (её ставит service.bat) сносим до стирания папки:
+      // работающая служба держит winws.exe, и удаление папки разорвалось бы
+      // наполовину; а остановленная, но записанная служба осталась бы висеть
+      // ссылкой на несуществующий файл.
+      if (key === 'zapret') {
+        const service = await zapret.serviceState()
+        if (service !== null) {
+          const removed = await zapret.removeService()
+          if (!removed && service !== 'STOPPED') {
+            return { ok: false, message: 'не удалось удалить службу zapret — снимите её через service.bat' }
+          }
+        }
+      }
+      const dir = component.dir
+      // Страховка от стирания общей папки: если пакет распакован прямо в
+      // components/ (service.bat лежит в её корне), resolveComponentDir честно
+      // считает пакетом всю папку — и «Удалить» стёрло бы заодно второй
+      // компонент и всё, что там ещё лежит. Такой расклад программа не
+      // трогает: его можно разобрать только руками. Заодно отказываемся
+      // стирать что-либо вне папок компонентов вовсе.
+      const roots = [COMPONENTS_DIR, path.join(BASE_DIR, 'components')].map((root) => path.resolve(root))
+      const resolved = path.resolve(dir)
+      const insideRoot = roots.some((root) => resolved.startsWith(root + path.sep))
+      if (!insideRoot) {
+        return { ok: false, message: 'компонент лежит в общей папке компонентов — удалите его вручную' }
+      }
+      if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true })
+      return { ok: true, message: '' }
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : String(error) }
+    }
+  })
 }
 
 /** Общий путь «обновить» и «поставить выбранную версию»: стоп, загрузка, подмена. */
@@ -660,13 +841,17 @@ export function reinstallKind(latest: string, current: string): ReinstallKind {
  * программа работает, поэтому ставит всегда установщик. Поднимает программу
  * сторож, он же передаёт ей версию, с которой её ставили.
  */
-export async function reinstallApp(): Promise<ReinstallResult> {
+export async function reinstallApp(
+  zapret: ZapretComponent,
+  tgws: TgWsComponent
+): Promise<ReinstallResult> {
   if (programUpdating) {
     return { ok: true, message: 'установка уже идёт', kind: 'reinstall', info: null }
   }
   const current = app.getVersion()
   const release = await latestRelease(APP_REPO)
   if (!release) {
+    programUpdating = false
     return { ok: false, message: 'не удалось спросить GitHub', kind: 'reinstall', info: null }
   }
   const latest = (release.tag_name ?? '').replace(/^v/, '')
@@ -695,11 +880,18 @@ export async function reinstallApp(): Promise<ReinstallResult> {
       info: null
     }
   }
+  // Флаг — до скачивания: всё время установки запуск обхода закрыт, иначе
+  // поднятый в этот момент winws установщик убьёт вместе с программой.
+  programUpdating = true
+  // Обходы гасим до скачивания: фильтр освобождается не в мгновение, и к
+  // концу загрузки ядро его точно отдало.
+  await stopComponentsForInstall(zapret, tgws)
   try {
     await download(installer.browser_download_url, path.join(os.tmpdir(), installer.name), (percent, stage, message) =>
       report('app', percent, stage, message)
     )
   } catch (error) {
+    void abortInstall(zapret, tgws)
     const message = error instanceof Error ? error.message : String(error)
     return { ok: false, message, kind: 'reinstall', info: null }
   }
@@ -728,14 +920,10 @@ export function programUpdateRunning(): boolean {
 }
 
 /**
- * Ставит скачанный установщик тихо и ставит сторожа.
- *
- * @param reinstall это переустановка той же версии, а не обновление: тогда
- *   окно перехода показывает версию без стрелки.
- */
-/**
  * Пуск установщика: наружу, чтобы стенд мог проверить весь путь, а не только
- * отдельные его куски.
+ * отдельные его куски. Обходы гасятся до вызова (stopComponentsForInstall);
+ * сама установка держит флаг programUpdating от входа до конца жизни
+ * программы — установщик закроет нас, а сторож поднимет новую копию.
  */
 export function runInstaller(target: string, fromVersion: string, reinstall: boolean): void {
   const { spawn } = require('node:child_process') as typeof import('node:child_process')
@@ -753,9 +941,6 @@ export function runInstaller(target: string, fromVersion: string, reinstall: boo
   // Сторожа ставим по номеру запущенного установщика: ждать по имени он
   // будет вечно, если имя в выводе tasklist окажется обрезанным.
   if (!setup.pid) return
-  // Считаем установку начавшейся только теперь: не запустился установщик —
-  // значит, программа не обновляется и кнопку гасить незачем.
-  programUpdating = true
   spawnRelaunchGuard({
     installerPid: setup.pid,
     installerName: path.basename(target).replace(/\.exe$/i, ''),
@@ -767,22 +952,80 @@ export function runInstaller(target: string, fromVersion: string, reinstall: boo
 }
 
 /**
+ * Обходы перед установкой программы.
+ *
+ * Установщик гасит программу силой (taskkill), а убитый на ходу winws
+ * оставляет фильтр WinDivert занятым: служба драйвера замирает посреди
+ * остановки, и обновлённая программа потом вечно крутит «запускается» —
+ * лечится только перезагрузкой. Поэтому обходы гасим сами и штатно, до
+ * запуска установщика. Компоненты живут в AppData, и установщик их файлов
+ * не касается — опасен именно живой winws, а не подмена файлов.
+ */
+async function stopComponentsForInstall(zapret: ZapretComponent, tgws: TgWsComponent): Promise<void> {
+  // Без запертой службы пакета: если человек ей пользуется, после обновления
+  // программа поднимет её обратно по конфигу; а на обновление со службой
+  // запрет останавливать не даёт.
+  await zapret.removeService()
+  await Promise.all([zapret.stop(), tgws.stop()])
+}
+
+/**
+ * Откат «установка идёт»: пришли сюда, значит, установщик так и не запущен
+ * (скача́ть не вышло или пуск обломался). Флаг возвращаем, а обход, который
+ * гасили под установку, поднимаем обратно — молча: человеку уже ушло окно
+ * с причиной сбоя.
+ */
+async function abortInstall(zapret: ZapretComponent, tgws: TgWsComponent): Promise<void> {
+  programUpdating = false
+  try {
+    await Promise.all([
+      zapret.installed() ? zapret.start() : Promise.resolve(),
+      tgws.installed() ? tgws.start() : Promise.resolve()
+    ])
+  } catch {
+    // поднять не вышло — человек включит сам кнопкой, душить ошибкой сбой скачивания не надо
+  }
+}
+
+/**
  * Обновление самой программы.
  *
  * exe занят, пока программа работает, поэтому скачиваем установщик,
  * останавливаем компоненты и запускаем его: установщик сам закроет нас и
  * поставит новую версию.
  */
-export async function applyAppUpdate(): Promise<{ ok: boolean; message: string }> {
+export async function applyAppUpdate(
+  zapret: ZapretComponent,
+  tgws: TgWsComponent
+): Promise<{ ok: boolean; message: string }> {
   if (programUpdating) return { ok: true, message: 'установка уже идёт' }
-  const release = await latestRelease(APP_REPO)
-  if (!release) return { ok: false, message: 'не удалось получить релиз' }
+  // Флаг — до сетевых обращений: всё время установки (вопрос к GitHub,
+  // скачивание, работа установщика) запуск обхода закрыт. Иначе winws,
+  // включённый в этот момент, установщик убьёт вместе с программой —
+  // а это занятый фильтр и вечное «запускается» после обновления.
+  programUpdating = true
+  const answer = await latestReleaseInfo(APP_REPO)
+  const release = answer.release
+  if (!release) {
+    programUpdating = false
+    return {
+      ok: false,
+      message:
+        answer.failure === 'network'
+          ? 'GitHub не ответил — проверьте сеть или прокси в настройках обновлений'
+          : 'в релизе программы не нашлось установщика'
+    }
+  }
   const files = assets(release)
   const installer = files.find((asset) => /\.exe$/i.test(asset.name))
   if (!installer) {
+    programUpdating = false
     await shell.openExternal(release.html_url)
     return { ok: true, message: 'открыта страница релиза' }
   }
+  // Обходы гасим до скачивания: фильтр освобождается не в мгновение, и к
+  // концу загрузки ядро его точно отдало.
+  await stopComponentsForInstall(zapret, tgws)
   const target = path.join(os.tmpdir(), installer.name)
   const say = (percent: number, stage: UpdateProgress['stage'], message: string) =>
     report('app', percent, stage, message)
@@ -807,6 +1050,9 @@ export async function applyAppUpdate(): Promise<{ ok: boolean; message: string }
     say(100, 'done', 'установщик запущен')
     return { ok: true, message: 'установщик запущен, программа закроется и поднимется сама' }
   } catch (error) {
+    // Скачать или запустить установщик не вышло — он сам не запущен:
+    // откатываем «установка идёт» и поднимаем обратно погашенный обход.
+    void abortInstall(zapret, tgws)
     const message = error instanceof Error ? error.message : String(error)
     say(0, 'error', message)
     return { ok: false, message }
