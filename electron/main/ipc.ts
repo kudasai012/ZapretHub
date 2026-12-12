@@ -563,40 +563,41 @@ export function registerIpc(): void {
     const wasRunning = services.zapret.isRunning()
 
     if (wasRunning) await services.zapret.stop()
+    // Стратегия проверки живёт только в памяти и только на время проверки:
+    // на диск она не пишется (см. runStrategy — та же логика), а по концу
+    // проверки возвращается выбор человека, даже если проверка упала.
     configStore.get().zapret.strategy = strategy
-    configStore.save()
 
-    const started = await services.zapret.start()
-    // Стратегия не поднялась — результат не выкидываем, а показываем причину
-    // по каждой цели. Пустой список выглядел как «проверок не было» (0% из 0),
-    // хотя проверять было что.
-    const results = started.ok ? await checkAll() : failedTargets(started.reason)
-    if (!started.ok) {
-      // стратегия не поднялась — показываем это вместо пустого результата
+    try {
+      const started = await services.zapret.start()
+      // Стратегия не поднялась — результат не выкидываем, а показываем причину
+      // по каждой цели. Пустой список выглядел как «проверок не было» (0% из 0),
+      // хотя проверять было что.
+      const results = started.ok ? await checkAll() : failedTargets(started.reason)
       emit('strategy:progress', { strategy, results })
-    } else {
-      emit('strategy:progress', { strategy, results })
+
+      if (!started.ok) {
+        notice(
+          'check',
+          `Стратегия не запустилась: ${strategy}`,
+          started.reason || 'причина не названа'
+        )
+      }
+
+      emit('strategy:done', { strategy, results })
+      broadcastAll()
+      return { strategy, status: 'done' as const, results, startedAt: Date.now(), finishedAt: Date.now() }
+    } finally {
+      // Возвращаем всегда: проверяющий winws гасится, стратегия — снова та,
+      // что выбрал человек, и работавший до проверки обход поднимается
+      // обратно с ней.
+      await services.zapret.stop().catch(() => {})
+      configStore.get().zapret.strategy = previous
+      // Обход работал до проверки — он должен работать и после: поднимаем
+      // его с прежней стратегией, иначе «проверить одну» молча гасила обход.
+      if (wasRunning) await services.zapret.start()
+      broadcastAll()
     }
-
-    if (!started.ok) {
-      notice(
-        'check',
-        `Стратегия не запустилась: ${strategy}`,
-        started.reason || 'причина не названа'
-      )
-    }
-
-    await services.zapret.stop()
-    configStore.get().zapret.strategy = previous
-    configStore.save()
-    // Обход работал до проверки — он должен работать и после: поднимаем его
-    // с прежней стратегией, иначе «проверить одну» молча гасила обход.
-    if (wasRunning) await services.zapret.start()
-
-    const finalResults = results
-    emit('strategy:done', { strategy, results: finalResults })
-    broadcastAll()
-    return { strategy, status: 'done' as const, results: finalResults, startedAt: Date.now(), finishedAt: Date.now() }
   })
 
   /**
@@ -1106,34 +1107,41 @@ async function runStrategy(
 
   if (wasRunning) await services.zapret.stop()
   if (sweep.stop) return { results: [], started: false, reason: '', aborted: true }
+  // Стратегия проверки — не выбор человека, поэтому в конфиг на диск она НЕ
+  // пишется: только в память, откуда её читает запуск winws. Раньше она
+  // сохранялась — и падение или снятие программы посреди проверки оставляло
+  // в config.json проверявшийся ALT: обход «сам» ехал на нём при следующем
+  // запуске, хотя человек его не выбирал.
   configStore.get().zapret.strategy = strategy
-  configStore.save()
 
-  const started = await services.zapret.start()
-  // Проверка сайтов — самая длинная фаза: её и режет стоп. Прилетел сигнал —
-  // замеры выкидываем, они оборвались на середине и врать ими нельзя.
-  let results: DiagnosticsTargetResult[] | null
-  if (sweep.stop) {
-    results = null
-  } else if (started.ok) {
-    results = await Promise.race([checkAll(), stopSignal.then(() => null)])
-  } else {
-    // Стратегия не поднялась — результат не выкидываем, а показываем причину
-    // по каждой цели. Пустой список выглядел как «проверок не было» (0% из 0),
-    // хотя проверять было что.
-    results = failedTargets(started.reason)
+  try {
+    const started = await services.zapret.start()
+    // Проверка сайтов — самая длинная фаза: её и режет стоп. Прилетел сигнал —
+    // замеры выкидываем, они оборвались на середине и врать ими нельзя.
+    let results: DiagnosticsTargetResult[] | null
+    if (sweep.stop) {
+      results = null
+    } else if (started.ok) {
+      results = await Promise.race([checkAll(), stopSignal.then(() => null)])
+    } else {
+      // Стратегия не поднялась — результат не выкидываем, а показываем причину
+      // по каждой цели. Пустой список выглядел как «проверок не было» (0% из 0),
+      // хотя проверять было что.
+      results = failedTargets(started.reason)
+    }
+    const aborted = results === null
+
+    if (!started.ok && !aborted) {
+      notice('check', `Стратегия не запустилась: ${strategy}`, started.reason || 'причина не названа')
+    }
+
+    return { results: results ?? [], started: started.ok, reason: started.reason, aborted }
+  } finally {
+    // Возвращаем всегда — и после удачи, и после ошибки: проверяющий winws
+    // гасится за собой, а стратегия в конфиге снова та, что выбрал человек.
+    await services.zapret.stop().catch(() => {})
+    configStore.get().zapret.strategy = previous
   }
-  const aborted = results === null
-
-  await services.zapret.stop()
-  configStore.get().zapret.strategy = previous
-  configStore.save()
-
-  if (!started.ok && !aborted) {
-    notice('check', `Стратегия не запустилась: ${strategy}`, started.reason || 'причина не названа')
-  }
-
-  return { results: results ?? [], started: started.ok, reason: started.reason, aborted }
 }
 
 /** Ход прогона: одна стратегия проверена, идёт следующая. */
