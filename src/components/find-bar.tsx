@@ -32,17 +32,16 @@ import { findMatches, stepMatch } from '@/lib/find'
  * встаёт на конец найденного, ничего «застывшего» в поле не остаётся.
  *
  * Открытие: Ctrl+F (или Cmd+F) — по физической клавише (event.code), так
- * что раскладка не важна: Ctrl+А на русской — то же самое. Если на
- * странице одно такое поле — хоткей глобальный; если несколько —
- * открывается то поле, где стоит фокус.
+ * что раскладка не важна: Ctrl+А на русской — то же самое. Хоткей
+ * срабатывает, только когда фокус УЖЕ в поле: сначала клик в текст, потом
+ * Ctrl+F. Раньше единственное поле на странице перехватывало Ctrl+F
+ * отовсюду и перекидывало человека в себя — хотел поиск в браузере,
+ * а очутился в строке поиска программы.
  *
  * Управление: Enter — следующее, Shift+Enter — предыдущее, Esc — закрыть.
  * Повторный Ctrl+F при открытой строке возвращает фокус в запрос — он
  * выделен целиком, стереть или переписать можно сразу.
  */
-
-/** Сколько таких полей сейчас на экране: одиночке хоткей достаётся глобально. */
-const mounted = new Set<symbol>()
 
 /**
  * Подкрутка к совпадению. Посчитать строку делением на высоту строки
@@ -259,16 +258,16 @@ function FindBar({
   closeRef.current = close
 
   useEffect(() => {
-    const self = Symbol('find-bar')
-    mounted.add(self)
     const onKey = (event: KeyboardEvent) => {
       // event.code, а не только event.key: с русской раскладкой та же
       // физическая клавиша даёт «а» вместо «f», и Ctrl+F молчал.
       const keyF = event.code === 'KeyF' || event.key.toLowerCase() === 'f' || event.key === 'а' || event.key === 'А'
       if ((event.ctrlKey || event.metaKey) && !event.altKey && keyF) {
         const mine = root.current?.contains(document.activeElement) ?? false
-        // Полей несколько, а фокус не в этом — хоткей не наш.
-        if (!mine && mounted.size > 1) return
+        // Фокус не в этом поле — хоткей не наш: поиск открывается только
+        // после клика в текст, иначе Ctrl+F перекидывал бы человека в поле
+        // со всей страницы.
+        if (!mine) return
         event.preventDefault()
         if (openRef.current) {
           // Строка уже открыта, а человек успел уйти в текст: Ctrl+F
@@ -299,7 +298,6 @@ function FindBar({
     document.addEventListener('keydown', onKey)
     return () => {
       document.removeEventListener('keydown', onKey)
-      mounted.delete(self)
     }
   }, [area, root, setOpen])
 

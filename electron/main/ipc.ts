@@ -47,7 +47,8 @@ import {
   listComponentVersions,
   reinstallApp,
   removeComponent,
-  programUpdateRunning
+  programUpdateRunning,
+  updateCheckFailedOnNetwork
 } from './updater'
 import type { BrowserId } from './browsers'
 import { BROWSER_NAMES, DOH_PROVIDERS, applyBrowsersDoh } from './browsers'
@@ -83,9 +84,12 @@ let announcedSignature = ''
 
 export async function announceUpdates(
   force: boolean
-): Promise<{ checked: UpdateInfo[]; versions: ComponentVersion[]; app: AppUpdateInfo | null }> {
+): Promise<{ checked: UpdateInfo[]; versions: ComponentVersion[]; app: AppUpdateInfo | null; networkDown: boolean }> {
   const checked = await checkComponents(services.zapret, services.tgws, force)
   const app = await checkApp(force)
+  // «Сети нет вовсе» — особый итог: запуск с ним решает повторить проверку
+  // позже, а не смириться до следующего старта программы.
+  const networkDown = updateCheckFailedOnNetwork()
   const signature = [...checked.map((info) => `${info.key}@${info.latest}`), app ? `app@${app.latest}` : '']
     .filter(Boolean)
     .join(';')
@@ -95,7 +99,7 @@ export async function announceUpdates(
     if (app) emit('app-update:available', app)
   }
   broadcastAll()
-  return { checked, versions: componentVersions(services.zapret, services.tgws), app }
+  return { checked, versions: componentVersions(services.zapret, services.tgws), app, networkDown }
 }
 
 /** Рассылает событие во все окна. */

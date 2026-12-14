@@ -267,6 +267,19 @@ const lastSeen: Record<ComponentKey, string> = { zapret: '', tgws: '' }
  */
 const lastFailure: Record<ComponentKey, 'network' | 'empty' | null> = { zapret: null, tgws: null }
 
+/** Промах последней проверки обновления самой программы — как у компонентов. */
+let appLastFailure: 'network' | 'empty' | null = null
+
+/**
+ * Правда, когда последняя проверка обновлений целиком уперлась в отсутствие
+ * сети: ни один репозиторий не ответил. По этому признаку запуск решает,
+ * стоит ли повторить проверку позже, — свежая загрузка ПК почти всегда
+ * начинается с мёртвой сети, и одна попытка через пару секунд обречена.
+ */
+export function updateCheckFailedOnNetwork(): boolean {
+  return lastFailure.zapret === 'network' && lastFailure.tgws === 'network' && appLastFailure === 'network'
+}
+
 /**
  * Что известно о версиях компонентов прямо сейчас.
  *
@@ -309,18 +322,21 @@ export async function checkComponents(
   if (!force && !dueForCheck(configStore.get().updates.lastCheck)) return []
   if (!force && !configStore.get().updates.autoCheck) return []
 
-  configStore.get().updates.lastCheck = Date.now() / 1000
-  configStore.save()
-
   const found: UpdateInfo[] = []
   const current: Record<ComponentKey, string> = {
     zapret: zapret.version() ?? '0',
     tgws: tgws.version() ?? '0'
   }
 
+  // Отметку «проверяли» пишем только когда GitHub ответил хоть по одному
+  // компоненту. Раньше она писалась до запросов: проверка при запуске
+  // утыкалась в ещё спящую после загрузки ПК сеть, а отметка уже стояла —
+  // и следующие шесть часов все проверки молча пропускались как «свежие».
+  let answered = 0
   for (const key of ['zapret', 'tgws'] as ComponentKey[]) {
     const answer = await latestReleaseInfo(REPOS[key])
     lastFailure[key] = answer.failure
+    if (answer.failure !== 'network') answered += 1
     const release = answer.release
     if (!release?.tag_name) continue
     const latest = release.tag_name.replace(/^v/, '')
@@ -337,13 +353,19 @@ export async function checkComponents(
       })
     }
   }
+  if (answered > 0) {
+    configStore.get().updates.lastCheck = Date.now() / 1000
+    configStore.save()
+  }
   return found
 }
 
 /** Ищет обновление самой программы. */
 export async function checkApp(force = false): Promise<AppUpdateInfo | null> {
   if (!force && !configStore.get().updates.autoCheck) return null
-  const release = await latestRelease(APP_REPO)
+  const answer = await latestReleaseInfo(APP_REPO)
+  appLastFailure = answer.failure
+  const release = answer.release
   if (!release?.tag_name) return null
   const latest = release.tag_name.replace(/^v/, '')
   const current = app.getVersion()

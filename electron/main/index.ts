@@ -781,18 +781,37 @@ async function bootstrap(): Promise<void> {
     else start()
   }
 
-  // Проверка обновлений при запуске: обе настройки про одно и то же, поэтому
-  // спрашиваем и ту, что в общих настройках, и ту, что в разделе обновлений.
-  if (configStore.get().general.checkUpdatesOnStart && configStore.get().updates.autoCheck) {
-    // Через IPC, а не напрямую: проверка рассылает результат в интерфейс,
-    // и плашка обновления появляется сама, без участия человека.
-    setTimeout(() => {
-      void announceUpdates(false).then((result) => {
-        if (result.checked.length > 0 || result.app) {
-          logger.write(`[hub] найдены обновления: ${result.checked.map((f) => f.key).join(', ') || 'программа'}`)
-        }
-      })
-    }, 4000).unref()
+  // Проверка обновлений при запуске. Тумблер в интерфейсе один — «проверять
+  // при запуске» в общих настройках; раньше требовался ещё и скрытый
+  // updates.autoCheck, которого человек не видит, и проверка могла молча
+  // не работать вовсе.
+  if (configStore.get().general.checkUpdatesOnStart) {
+    // force: запуск программы — это и есть обещанная проверка, а не фоновая:
+    // «недавно проверяли» не должно её отменять, иначе после ручной проверки
+    // и перезапуска программа шесть часов молчала.
+    //
+    // Свежая загрузка ПК — отдельная история: программа из автозапуска
+    // поднимается раньше сети, и одна попытка обречена. Повторяем с
+    // нарастающей паузой, пока сеть не оживёт, — суммарно около 12 минут,
+    // этого хватает и на медленный Wi-Fi, и на модем.
+    const delays = [4000, 30000, 60000, 120000, 300000, 300000]
+    const attempt = (index: number): void => {
+      if (index >= delays.length) return
+      setTimeout(() => {
+        announceUpdates(true)
+          .then((result) => {
+            if (result.networkDown) {
+              attempt(index + 1)
+              return
+            }
+            if (result.checked.length > 0 || result.app) {
+              logger.write(`[hub] найдены обновления: ${result.checked.map((f) => f.key).join(', ') || 'программа'}`)
+            }
+          })
+          .catch(() => attempt(index + 1))
+      }, delays[index]).unref()
+    }
+    attempt(0)
   }
 }
 
