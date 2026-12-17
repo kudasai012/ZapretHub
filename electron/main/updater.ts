@@ -16,7 +16,8 @@ import type {
   ComponentRelease,
   ComponentVersion,
   UpdateInfo,
-  UpdateProgress
+  UpdateProgress,
+  AppReleaseInfo
 } from '@shared/contract'
 import { BACKUPS_DIR, BASE_DIR, COMPONENTS_DIR } from './paths'
 import { configStore, dueForCheck, tmpDir } from './config'
@@ -49,23 +50,31 @@ interface GitHubRelease {
   assets: GitHubAsset[]
 }
 
-/** Сравнение версий: «1.10.2» больше «1.9.3». */
-export function compareVersions(a: string, b: string): number {
-  const pa = a.replace(/^v/, '').split(/[.\-+]/).map((part) => (/^\d+$/.test(part) ? Number(part) : part))
-  const pb = b.replace(/^v/, '').split(/[.\-+]/).map((part) => (/^\d+$/.test(part) ? Number(part) : part))
-  const len = Math.max(pa.length, pb.length)
-  for (let i = 0; i < len; i += 1) {
-    const x = pa[i] ?? 0
-    const y = pb[i] ?? 0
-    if (typeof x === 'number' && typeof y === 'number') {
-      if (x !== y) return x - y
-      continue
-    }
-    const sx = String(x)
-    const sy = String(y)
-    if (sx !== sy) return sx < sy ? -1 : 1
+import { compareVersions } from '@shared/versions'
+export { compareVersions }
+
+/**
+ * Последние релизы самой программы, новые первыми, — для кнопки «Ещё
+ * изменения» в окне релиза: человек, пропустивший несколько версий,
+ * дочитывает их заметки вплоть до своей установленной. Промах сети — пустой
+ * список: окно тогда показывает только свежие заметки, без кнопки.
+ */
+export async function listAppReleases(limit = 30): Promise<AppReleaseInfo[]> {
+  try {
+    const releases = await github<GitHubRelease[]>(`/repos/${APP_REPO}/releases?per_page=${limit}`)
+    if (!Array.isArray(releases)) return []
+    return releases
+      .filter((release) => release?.tag_name)
+      .map((release) => ({
+        version: release.tag_name.replace(/^v/i, ''),
+        notes: (release.body ?? '').slice(0, 4000),
+        publishedAt: typeof release.published_at === 'string' ? release.published_at : '',
+        url: typeof release.html_url === 'string' ? release.html_url : ''
+      }))
+  } catch (error) {
+    logger.write(`[updater] не удалось получить список релизов программы: ${String(error)}`)
+    return []
   }
-  return 0
 }
 
 /**

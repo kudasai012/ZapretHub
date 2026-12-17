@@ -226,6 +226,14 @@ export interface AppUpdateInfo {
   publishedAt: string
 }
 
+/** Заметки прошлого выпуска программы — для кнопки «Ещё изменения». */
+export interface AppReleaseInfo {
+  version: string
+  notes: string
+  publishedAt: string
+  url: string
+}
+
 export type UpdateTarget = 'zapret' | 'tgws' | 'app'
 
 /** Где обновление и сколько сделано. */
@@ -439,6 +447,8 @@ export interface HubApi {
     check(force: boolean): Promise<{ available: boolean; info: AppUpdateInfo | null }>
     /** Скачивает установщик и запускает его. */
     apply(): Promise<{ ok: boolean; message: string }>
+    /** Выпуски программы, новые первыми, — для «Ещё изменения» в окне релиза. */
+    releases(): Promise<AppReleaseInfo[]>
   }
 
   shell: {

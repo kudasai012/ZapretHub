@@ -342,7 +342,10 @@ function FindBar({
           placeholder={t('find.placeholder')}
           aria-label={t('find.placeholder')}
           spellCheck={false}
-          className="h-6 w-44 bg-transparent px-1 text-xs outline-none placeholder:text-muted-foreground"
+          // Фон и цвет заданы явно, не «прозрачный + наследование»: на части
+          // машин поле рисовалось белым с чёрным текстом — пятном на тёмной
+          // панели поиска.
+          className="h-6 w-44 rounded-sm bg-background px-1 text-xs text-foreground outline-none placeholder:text-muted-foreground"
         />
         <span
           className={cn(

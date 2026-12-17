@@ -83,7 +83,7 @@ const GROUPS: Record<string, readonly string[]> = {
   // 'apply' здесь обязателен: без него кнопка «Обновить сейчас» в окне релиза
   // зовёт undefined и молча ничего не делает — контракт метод объявляет, а мост
   // его не отдаёт.
-  'app-update': ['check', 'apply'],
+  'app-update': ['check', 'apply', 'releases'],
   shell: ['openPath', 'openUrl'],
   window: ['minimize', 'close', 'isMaximized', 'toggleMaximize'],
   app: ['version', 'restart', 'uninstallInfo', 'uninstall', 'reinstall']

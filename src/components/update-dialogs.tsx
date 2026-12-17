@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Check, Download, Loader2, TriangleAlert } from 'lucide-react'
-import type { AppUpdateInfo, UpdateProgress } from '@shared/contract'
+import type { AppReleaseInfo, AppUpdateInfo, UpdateProgress } from '@shared/contract'
+import { BACKLOG_STEP, backlogReleases } from '@/lib/release-backlog'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -129,6 +130,12 @@ export function ReleaseNotesDialog({
   // Почему не получилось. Раньше провал не показывался вовсе: кнопка гасила
   // спиннер, окно оставалось открытым, и выглядело это как «кнопка не работает».
   const [error, setError] = useState('')
+  // Прошлые выпуски между установленной версией и свежей: пропустивший
+  // несколько обновлений дочитывает их кнопкой «Ещё изменения». null —
+  // список ещё едет с GitHub; пустой массив — дочитывать нечего (человек
+  // обновлялся регулярно), и кнопки нет вовсе.
+  const [backlog, setBacklog] = useState<AppReleaseInfo[] | null>(null)
+  const [revealed, setRevealed] = useState(0)
 
   useEffect(() => {
     if (open) {
@@ -136,6 +143,26 @@ export function ReleaseNotesDialog({
       setError('')
     }
   }, [open])
+
+  useEffect(() => {
+    if (!open || !info) return
+    setBacklog(null)
+    setRevealed(0)
+    let cancelled = false
+    // Метод моложе самого окна: старый мост (программа ещё не обновилась)
+    // его не отдаёт — тогда просто живём без кнопки, а не падаем.
+    Promise.resolve()
+      .then(() => (window.hub.appUpdate.releases ? window.hub.appUpdate.releases() : []))
+      .then((list) => {
+        if (!cancelled) setBacklog(backlogReleases(list, info.current, info.latest))
+      })
+      .catch(() => {
+        if (!cancelled) setBacklog([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, info])
 
   const update = async () => {
     setBusy(true)
@@ -171,6 +198,20 @@ export function ReleaseNotesDialog({
             этого вместо заголовков и списков человек видит «### » и «* ». */}
         <div className="max-h-64 overflow-y-auto rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground">
           {info?.notes?.trim() ? <MarkdownView text={info.notes} /> : t('appupd.no_notes')}
+          {(backlog ?? []).slice(0, revealed).map((release) => (
+            <div key={release.version} className="mt-3 border-t border-border/60 pt-3">
+              <div className="mb-1 font-semibold text-foreground">Zapret Hub {release.version}</div>
+              {release.notes.trim() ? <MarkdownView text={release.notes} /> : t('appupd.no_notes')}
+            </div>
+          ))}
+          {backlog !== null && revealed < backlog.length ? (
+            // По центру снизу: пролистал до конца — дочитал прошлые выпуски.
+            <div className="mt-3 flex justify-center">
+              <Button variant="outline" size="sm" onClick={() => setRevealed((n) => n + BACKLOG_STEP)}>
+                {t('appupd.more_changes')}
+              </Button>
+            </div>
+          ) : null}
         </div>
 
         {error ? (

@@ -48,7 +48,8 @@ import {
   reinstallApp,
   removeComponent,
   programUpdateRunning,
-  updateCheckFailedOnNetwork
+  updateCheckFailedOnNetwork,
+  listAppReleases
 } from './updater'
 import type { BrowserId } from './browsers'
 import { BROWSER_NAMES, DOH_PROVIDERS, applyBrowsersDoh } from './browsers'
@@ -911,6 +912,8 @@ export function registerIpc(): void {
     if (info) emit('app-update:available', info)
     return { available: info !== null, info }
   })
+
+  ipcMain.handle('app-update:releases', async () => listAppReleases())
 
   ipcMain.handle('app-update:apply', async () => {
     // Обходы гасит сама установка (applyAppUpdate) до запуска установщика —
